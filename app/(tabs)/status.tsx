@@ -1,0 +1,255 @@
+import * as Battery from 'expo-battery';
+import * as Network from 'expo-network';
+import { useFocusEffect } from 'expo-router';
+import React, { useCallback, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { isBackgroundTrackingActive } from '../../src/location/backgroundTask';
+import {
+  flushLocationQueue,
+  sendCurrentLocationNow,
+} from '../../src/network/uploader';
+import { getQueuedCount } from '../../src/storage/locationQueue';
+import {
+  getLastMotionState,
+  getLastUploadTimestamp,
+  loadPreferences,
+} from '../../src/storage/preferences';
+import { loadSecureConfig } from '../../src/storage/secureConfig';
+import type { ConnectionState } from '../../src/types/location';
+
+function getStateBadge(state: ConnectionState): { label: string; color: string } {
+  switch (state) {
+    case 'live':
+      return { label: 'LIVE', color: '#16A34A' };
+    case 'parked':
+      return { label: 'PARKED', color: '#D97706' };
+    case 'offline':
+      return { label: 'OFFLINE', color: '#DC2626' };
+    case 'unconfigured':
+      return { label: 'UNCONFIGURED', color: '#64748B' };
+  }
+}
+
+export default function StatusScreen() {
+  const [connectionState, setConnectionState] =
+    useState<ConnectionState>('unconfigured');
+  const [lastUploadTst, setLastUploadTst] = useState<number | null>(null);
+  const [queuedCount, setQueuedCount] = useState<number>(0);
+  const [batteryPct, setBatteryPct] = useState<number | null>(null);
+  const [motionState, setMotionState] = useState<'moving' | 'stationary'>(
+    'stationary'
+  );
+  const [trackingActive, setTrackingActive] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const refreshStatus = useCallback(async () => {
+    const [config, net, queue, lastTst, batt, motion, prefs, taskRunning] =
+      await Promise.all([
+        loadSecureConfig(),
+        Network.getNetworkStateAsync(),
+        getQueuedCount(),
+        getLastUploadTimestamp(),
+        Battery.getBatteryLevelAsync().catch(() => -1),
+        getLastMotionState(),
+        loadPreferences(),
+        isBackgroundTrackingActive(),
+      ]);
+
+    setQueuedCount(queue);
+    setLastUploadTst(lastTst);
+    setBatteryPct(batt >= 0 ? Math.round(batt * 100) : null);
+    setMotionState(motion);
+    setTrackingActive(taskRunning);
+
+    if (!config) {
+      setConnectionState('unconfigured');
+    } else if (!net.isConnected || net.isInternetReachable === false) {
+      setConnectionState('offline');
+    } else if (!prefs.trackingEnabled || !taskRunning) {
+      setConnectionState('parked');
+    } else {
+      setConnectionState('live');
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshStatus();
+    }, [refreshStatus])
+  );
+
+  const handleSendNow = async () => {
+    setSending(true);
+    try {
+      const res = await sendCurrentLocationNow();
+      await refreshStatus();
+      if (res.ok) {
+        Alert.alert('Location Sent', 'Encrypted location update uploaded.');
+      } else {
+        Alert.alert(
+          'Queued Offline',
+          res.error
+            ? `${res.error}. Queued points: ${res.remaining}`
+            : `Saved to offline queue (${res.remaining} pending).`
+        );
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleFlushQueue = async () => {
+    setSending(true);
+    try {
+      const res = await flushLocationQueue();
+      await refreshStatus();
+      Alert.alert(
+        'Queue Sync',
+        `Uploaded ${res.sent} point(s). Remaining in queue: ${res.remaining}.`
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const badge = getStateBadge(connectionState);
+
+  return (
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={async () => {
+            setRefreshing(true);
+            await refreshStatus();
+            setRefreshing(false);
+          }}
+          tintColor="#2563EB"
+        />
+      }
+    >
+      <View style={styles.card}>
+        <Text style={styles.cardLabel}>Connection State</Text>
+        <View style={[styles.badge, { backgroundColor: badge.color }]}>
+          <Text style={styles.badgeText}>{badge.label}</Text>
+        </View>
+        <Text style={styles.metaText}>
+          Background Service: {trackingActive ? 'Running' : 'Stopped'} (
+          {motionState === 'moving' ? 'High-Frequency' : 'Battery-Saving'})
+        </Text>
+      </View>
+
+      <View style={styles.grid}>
+        <View style={styles.statBox}>
+          <Text style={styles.statLabel}>Offline Queue</Text>
+          <Text style={styles.statValue}>{queuedCount}</Text>
+          <Text style={styles.statHint}>points pending</Text>
+        </View>
+        <View style={styles.statBox}>
+          <Text style={styles.statLabel}>Battery Level</Text>
+          <Text style={styles.statValue}>
+            {batteryPct !== null ? `${batteryPct}%` : '--'}
+          </Text>
+          <Text style={styles.statHint}>reported in payload</Text>
+        </View>
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.cardLabel}>Last Successful Encrypted Upload</Text>
+        <Text style={styles.timestampText}>
+          {lastUploadTst
+            ? new Date(lastUploadTst * 1000).toLocaleString()
+            : 'No uploads recorded yet'}
+        </Text>
+      </View>
+
+      <Pressable
+        style={[styles.primaryBtn, sending && styles.disabledBtn]}
+        onPress={handleSendNow}
+        disabled={sending}
+      >
+        {sending ? (
+          <ActivityIndicator color="#FFFFFF" />
+        ) : (
+          <Text style={styles.primaryBtnText}>Send Location Now</Text>
+        )}
+      </Pressable>
+
+      {queuedCount > 0 && (
+        <Pressable
+          style={[styles.secondaryBtn, sending && styles.disabledBtn]}
+          onPress={handleFlushQueue}
+          disabled={sending}
+        >
+          <Text style={styles.secondaryBtnText}>
+            Flush Offline Queue ({queuedCount})
+          </Text>
+        </Pressable>
+      )}
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#0F172A' },
+  content: { padding: 20, gap: 14 },
+  card: {
+    backgroundColor: '#1E293B',
+    borderRadius: 14,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  cardLabel: { color: '#94A3B8', fontSize: 13, fontWeight: '600', marginBottom: 10 },
+  badge: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  badgeText: { color: '#FFFFFF', fontWeight: '800', fontSize: 13, letterSpacing: 0.8 },
+  metaText: { color: '#CBD5E1', fontSize: 13, marginTop: 10 },
+  grid: { flexDirection: 'row', gap: 12 },
+  statBox: {
+    flex: 1,
+    backgroundColor: '#1E293B',
+    borderRadius: 14,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  statLabel: { color: '#94A3B8', fontSize: 13, fontWeight: '600' },
+  statValue: { color: '#F8FAFC', fontSize: 28, fontWeight: '800', marginTop: 6 },
+  statHint: { color: '#64748B', fontSize: 12, marginTop: 2 },
+  timestampText: { color: '#F8FAFC', fontSize: 15, fontWeight: '600' },
+  primaryBtn: {
+    backgroundColor: '#2563EB',
+    borderRadius: 12,
+    paddingVertical: 15,
+    alignItems: 'center',
+    marginTop: 6,
+  },
+  secondaryBtn: {
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#3B82F6',
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  disabledBtn: { opacity: 0.6 },
+  primaryBtnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
+  secondaryBtnText: { color: '#60A5FA', fontSize: 14, fontWeight: '700' },
+});

@@ -1,0 +1,81 @@
+import '../src/location/backgroundTask';
+
+import * as ExpoLinking from 'expo-linking';
+import { Stack, useRouter } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import React, { useEffect } from 'react';
+import { Alert } from 'react-native';
+import { parseSetupInput } from '../src/linking/parseSetupLink';
+import { startBackgroundTracking } from '../src/location/backgroundTask';
+import { startConnectivityFlushListener } from '../src/network/uploader';
+import { loadPreferences, savePreferences } from '../src/storage/preferences';
+import { loadSecureConfig, saveSecureConfig } from '../src/storage/secureConfig';
+
+export default function RootLayout() {
+  const router = useRouter();
+
+  useEffect(() => {
+    const stopNetListener = startConnectivityFlushListener();
+
+    async function handleIncomingUrl(url: string | null) {
+      if (!url) return;
+      const parsed = parseSetupInput(url);
+      if (!parsed) return;
+
+      await saveSecureConfig(parsed.config);
+      if (parsed.haDashboardUrl) {
+        await savePreferences({ haDashboardUrl: parsed.haDashboardUrl });
+      }
+
+      const prefs = await loadPreferences();
+      if (prefs.trackingEnabled) {
+        await startBackgroundTracking(prefs.sensitivity);
+      }
+
+      Alert.alert(
+        'Setup Imported',
+        'Webhook URL and encryption key were saved securely.',
+        [{ text: 'OK', onPress: () => router.replace('/(tabs)') }]
+      );
+    }
+
+    void ExpoLinking.getInitialURL().then(handleIncomingUrl);
+    const subscription = ExpoLinking.addEventListener('url', (event) => {
+      void handleIncomingUrl(event.url);
+    });
+
+    void (async () => {
+      const config = await loadSecureConfig();
+      if (!config) {
+        router.replace('/setup');
+      } else {
+        const prefs = await loadPreferences();
+        if (prefs.trackingEnabled) {
+          await startBackgroundTracking(prefs.sensitivity);
+        }
+      }
+    })();
+
+    return () => {
+      stopNetListener();
+      subscription.remove();
+    };
+  }, [router]);
+
+  return (
+    <>
+      <StatusBar style="auto" />
+      <Stack screenOptions={{ headerShown: false }}>
+        <Stack.Screen name="(tabs)" />
+        <Stack.Screen
+          name="setup"
+          options={{
+            headerShown: true,
+            title: 'Family Locator Setup',
+            presentation: 'modal',
+          }}
+        />
+      </Stack>
+    </>
+  );
+}
