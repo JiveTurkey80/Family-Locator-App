@@ -44,14 +44,11 @@ function getLocationOptions(
 
   const timeInterval =
     sensitivity === 'high' ? 60_000 : sensitivity === 'balanced' ? 180_000 : 300_000;
-  const distanceInterval =
-    sensitivity === 'high' ? 50 : sensitivity === 'balanced' ? 100 : 200;
 
   return {
     accuracy: Location.Accuracy.Balanced,
     timeInterval,
-    distanceInterval,
-    deferredUpdatesInterval: timeInterval,
+    distanceInterval: 0,
     showsBackgroundLocationIndicator: true,
     pausesUpdatesAutomatically: false,
     activityType: Location.ActivityType.Other,
