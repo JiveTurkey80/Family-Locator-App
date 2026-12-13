@@ -97,7 +97,7 @@ export async function flushLocationQueue(): Promise<{
     }
 
     const net = await Network.getNetworkStateAsync();
-    if (!net.isConnected || net.isInternetReachable === false) {
+    if (net.isConnected === false) {
       return { sent: 0, remaining: await getQueuedCount() };
     }
 
@@ -113,11 +113,14 @@ export async function flushLocationQueue(): Promise<{
 
       let batchFailed = false;
       for (const item of batch) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 15_000);
         try {
           const response = await fetch(config.webhookUrl, {
             method: 'POST',
             headers,
             body: item.payloadJson,
+            signal: controller.signal,
           });
 
           if (!response.ok) {
@@ -133,6 +136,8 @@ export async function flushLocationQueue(): Promise<{
           await incrementQueuedAttempts(item.id);
           batchFailed = true;
           break;
+        } finally {
+          clearTimeout(timeoutId);
         }
       }
 

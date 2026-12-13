@@ -188,6 +188,9 @@ export default function SettingsScreen() {
           Background (Always) Location: {diagnostics?.background ?? '...'}
         </Text>
         <Text style={styles.diagLine}>
+          Notifications (Foreground Service): {diagnostics?.notifications ?? '...'}
+        </Text>
+        <Text style={styles.diagLine}>
           Location Services Enabled: {diagnostics?.servicesEnabled ? 'Yes' : 'No'}
         </Text>
         <Text style={styles.diagLine}>
@@ -202,7 +205,7 @@ export default function SettingsScreen() {
             style={[styles.secondaryBtn, styles.flex1]}
             onPress={handleRequestPermissions}
           >
-            <Text style={styles.secondaryBtnText}>Request Location</Text>
+            <Text style={styles.secondaryBtnText}>Request Permissions</Text>
           </Pressable>
           <Pressable
             style={[styles.secondaryBtn, styles.flex1]}
