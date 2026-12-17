@@ -4,11 +4,11 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'Family Locator',
   slug: 'family-locator-app',
-  version: '1.1.1',
+  version: '1.1.2',
   orientation: 'portrait',
   scheme: ['familylocator', 'owntracks'],
   userInterfaceStyle: 'automatic',
-  newArchEnabled: true,
+  newArchEnabled: false,
   ios: {
     supportsTablet: true,
     bundleIdentifier: 'com.familylocator.app',

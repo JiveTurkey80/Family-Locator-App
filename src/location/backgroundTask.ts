@@ -131,9 +131,12 @@ function getLocationOptions(
 ): Location.LocationTaskOptions {
   if (mode === 'moving') {
     if (remoteOverride?.mode === 'move') {
+      // Keep a 5s floor on Android so expo-task-manager's JobScheduler is not
+      // repeatedly cancelled/rescheduled before firing, while staying <= 6s for
+      // Family Locator's driving/crash checks.
       const timeInterval =
         Platform.OS === 'android'
-          ? clamp((remoteOverride.moveModeLocatorIntervalSec ?? 2) * 1000, 1_000, 60_000)
+          ? clamp((remoteOverride.moveModeLocatorIntervalSec ?? 5) * 1000, 5_000, 60_000)
           : clamp((remoteOverride.locatorIntervalSec ?? 5) * 1000, 1_000, 60_000);
       const distanceInterval =
         Platform.OS === 'android'
@@ -157,7 +160,15 @@ function getLocationOptions(
     }
 
     const timeInterval =
-      sensitivity === 'high' ? 2_000 : sensitivity === 'balanced' ? 5_000 : 30_000;
+      Platform.OS === 'android'
+        ? sensitivity === 'battery_saver'
+          ? 30_000
+          : 5_000
+        : sensitivity === 'high'
+          ? 2_000
+          : sensitivity === 'balanced'
+            ? 5_000
+            : 30_000;
     const distanceInterval =
       Platform.OS === 'android'
         ? sensitivity === 'battery_saver'
@@ -299,45 +310,49 @@ registerServerCommandHandler(handleServerCommands);
 TaskManager.defineTask<GeofenceTaskPayload>(
   GEOFENCE_TASK_NAME,
   async ({ data, error }) => {
-    if (
-      error ||
-      Platform.OS !== 'ios' ||
-      data?.eventType !== Location.LocationGeofencingEventType.Exit
-    ) {
-      return;
-    }
-
-    const prefs = await loadPreferences();
-    if (!prefs.trackingEnabled) {
-      return;
-    }
-
-    let loc: Location.LocationObject | null = null;
     try {
-      loc = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced,
-      });
-    } catch {
-      loc = await Location.getLastKnownPositionAsync().catch(() => null);
-    }
-
-    if (loc) {
-      try {
-        await buildAndEnqueueLocation(loc, 'c');
-        await flushLocationQueue();
-      } catch {
-        // Ignore if app is not yet configured
+      if (
+        error ||
+        Platform.OS !== 'ios' ||
+        data?.eventType !== Location.LocationGeofencingEventType.Exit
+      ) {
+        return;
       }
-      await updateIosFollowGeofence(
-        loc.coords.latitude,
-        loc.coords.longitude,
-        true
-      );
-    }
 
-    const active = await isBackgroundTrackingActive();
-    if (!active) {
-      await startBackgroundTracking(prefs.sensitivity);
+      const prefs = await loadPreferences();
+      if (!prefs.trackingEnabled) {
+        return;
+      }
+
+      let loc: Location.LocationObject | null = null;
+      try {
+        loc = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        });
+      } catch {
+        loc = await Location.getLastKnownPositionAsync().catch(() => null);
+      }
+
+      if (loc) {
+        try {
+          await buildAndEnqueueLocation(loc, 'c');
+          await flushLocationQueue();
+        } catch {
+          // Ignore if app is not yet configured
+        }
+        await updateIosFollowGeofence(
+          loc.coords.latitude,
+          loc.coords.longitude,
+          true
+        );
+      }
+
+      const active = await isBackgroundTrackingActive();
+      if (!active) {
+        await startBackgroundTracking(prefs.sensitivity);
+      }
+    } catch {
+      // Never leave a background task promise rejected.
     }
   }
 );
@@ -345,86 +360,90 @@ TaskManager.defineTask<GeofenceTaskPayload>(
 TaskManager.defineTask<LocationTaskPayload>(
   LOCATION_TASK_NAME,
   async ({ data, error }) => {
-    if (error || !data?.locations?.length) {
-      return;
-    }
-
-    for (const loc of data.locations) {
-      try {
-        await buildAndEnqueueLocation(loc, 't');
-      } catch {
-        // Ignore if app is not yet configured
-      }
-    }
-
-    await flushLocationQueue();
-
-    const latestLoc = data.locations[data.locations.length - 1];
-    if (Platform.OS === 'ios') {
-      await updateIosFollowGeofence(
-        latestLoc.coords.latitude,
-        latestLoc.coords.longitude
-      );
-    }
-
-    const validSpeeds = data.locations
-      .map((loc) => loc.coords.speed)
-      .filter((s): s is number => typeof s === 'number' && Number.isFinite(s) && s >= 0);
-
-    const maxSpeed = validSpeeds.length > 0 ? Math.max(...validSpeeds) : null;
-    const now = Date.now();
-    const [currentMode, remoteOverride, lowSpeedSince] = await Promise.all([
-      getLastMotionState(),
-      getRemoteTrackingOverride(),
-      getLowSpeedSince(),
-    ]);
-
-    // Keep remote live mode alive during continuous drives instead of timing out mid-trip.
-    if (
-      remoteOverride?.mode === 'move' &&
-      maxSpeed !== null &&
-      maxSpeed >= STATIONARY_SPEED_THRESHOLD_MPS &&
-      remoteOverride.expiresAt - now < REMOTE_MOVE_RENEW_THRESHOLD_MS
-    ) {
-      await setRemoteTrackingOverride({
-        ...remoteOverride,
-        updatedAt: now,
-        expiresAt: now + REMOTE_MOVE_TTL_MS,
-      });
-    }
-
-    if (maxSpeed === null) {
-      return;
-    }
-
-    if (maxSpeed >= STATIONARY_SPEED_THRESHOLD_MPS && lowSpeedSince !== null) {
-      await setLowSpeedSince(null);
-    }
-
-    if (currentMode === 'stationary' && maxSpeed >= MOVING_SPEED_THRESHOLD_MPS) {
-      await Promise.all([setLastMotionState('moving'), setLowSpeedSince(null)]);
-      const prefs = await loadPreferences();
-      if (prefs.trackingEnabled) {
-        await startBackgroundTracking(prefs.sensitivity, 'moving', remoteOverride);
-      }
-    } else if (currentMode === 'moving' && maxSpeed < STATIONARY_SPEED_THRESHOLD_MPS) {
-      const since = lowSpeedSince ?? now;
-      if (lowSpeedSince === null) {
-        await setLowSpeedSince(now);
-      }
-
-      // Hold live mode while Home Assistant's remote MOVE override is active.
-      if (remoteOverride?.mode === 'move') {
+    try {
+      if (error || !data?.locations?.length) {
         return;
       }
 
-      if (now - since >= STATIONARY_DEBOUNCE_MS) {
-        await Promise.all([setLastMotionState('stationary'), setLowSpeedSince(null)]);
-        const prefs = await loadPreferences();
-        if (prefs.trackingEnabled) {
-          await startBackgroundTracking(prefs.sensitivity, 'stationary', null);
+      for (const loc of data.locations) {
+        try {
+          await buildAndEnqueueLocation(loc, 't');
+        } catch {
+          // Ignore if app is not yet configured
         }
       }
+
+      await flushLocationQueue();
+
+      const latestLoc = data.locations[data.locations.length - 1];
+      if (Platform.OS === 'ios') {
+        await updateIosFollowGeofence(
+          latestLoc.coords.latitude,
+          latestLoc.coords.longitude
+        );
+      }
+
+      const validSpeeds = data.locations
+        .map((loc) => loc.coords.speed)
+        .filter((s): s is number => typeof s === 'number' && Number.isFinite(s) && s >= 0);
+
+      const maxSpeed = validSpeeds.length > 0 ? Math.max(...validSpeeds) : null;
+      const now = Date.now();
+      const [currentMode, remoteOverride, lowSpeedSince] = await Promise.all([
+        getLastMotionState(),
+        getRemoteTrackingOverride(),
+        getLowSpeedSince(),
+      ]);
+
+      // Keep remote live mode alive during continuous drives instead of timing out mid-trip.
+      if (
+        remoteOverride?.mode === 'move' &&
+        maxSpeed !== null &&
+        maxSpeed >= STATIONARY_SPEED_THRESHOLD_MPS &&
+        remoteOverride.expiresAt - now < REMOTE_MOVE_RENEW_THRESHOLD_MS
+      ) {
+        await setRemoteTrackingOverride({
+          ...remoteOverride,
+          updatedAt: now,
+          expiresAt: now + REMOTE_MOVE_TTL_MS,
+        });
+      }
+
+      if (maxSpeed === null) {
+        return;
+      }
+
+      if (maxSpeed >= STATIONARY_SPEED_THRESHOLD_MPS && lowSpeedSince !== null) {
+        await setLowSpeedSince(null);
+      }
+
+      if (currentMode === 'stationary' && maxSpeed >= MOVING_SPEED_THRESHOLD_MPS) {
+        await Promise.all([setLastMotionState('moving'), setLowSpeedSince(null)]);
+        const prefs = await loadPreferences();
+        if (prefs.trackingEnabled) {
+          await startBackgroundTracking(prefs.sensitivity, 'moving', remoteOverride);
+        }
+      } else if (currentMode === 'moving' && maxSpeed < STATIONARY_SPEED_THRESHOLD_MPS) {
+        const since = lowSpeedSince ?? now;
+        if (lowSpeedSince === null) {
+          await setLowSpeedSince(now);
+        }
+
+        // Hold live mode while Home Assistant's remote MOVE override is active.
+        if (remoteOverride?.mode === 'move') {
+          return;
+        }
+
+        if (now - since >= STATIONARY_DEBOUNCE_MS) {
+          await Promise.all([setLastMotionState('stationary'), setLowSpeedSince(null)]);
+          const prefs = await loadPreferences();
+          if (prefs.trackingEnabled) {
+            await startBackgroundTracking(prefs.sensitivity, 'stationary', null);
+          }
+        }
+      }
+    } catch {
+      // Never leave a background task promise rejected.
     }
   }
 );
