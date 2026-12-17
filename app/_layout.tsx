@@ -64,7 +64,7 @@ export default function RootLayout() {
 
   return (
     <>
-      <StatusBar style="auto" />
+      <StatusBar style="light" />
       <Stack screenOptions={{ headerShown: false }}>
         <Stack.Screen name="(tabs)" />
         <Stack.Screen
@@ -73,6 +73,8 @@ export default function RootLayout() {
             headerShown: true,
             title: 'Family Locator Setup',
             presentation: 'modal',
+            headerStyle: { backgroundColor: '#0F172A' },
+            headerTintColor: '#F8FAFC',
           }}
         />
       </Stack>

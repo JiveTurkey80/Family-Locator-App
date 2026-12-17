@@ -21,10 +21,14 @@ import { getQueuedCount } from '../../src/storage/locationQueue';
 import {
   getLastMotionState,
   getLastUploadTimestamp,
+  getRemoteTrackingOverride,
   loadPreferences,
 } from '../../src/storage/preferences';
 import { loadSecureConfig } from '../../src/storage/secureConfig';
-import type { ConnectionState } from '../../src/types/location';
+import type {
+  ConnectionState,
+  RemoteTrackingOverride,
+} from '../../src/types/location';
 
 function getStateBadge(state: ConnectionState): { label: string; color: string } {
   switch (state) {
@@ -39,36 +43,68 @@ function getStateBadge(state: ConnectionState): { label: string; color: string }
   }
 }
 
+function getBatteryStateLabel(state: Battery.BatteryState): string {
+  switch (state) {
+    case Battery.BatteryState.CHARGING:
+      return 'Charging';
+    case Battery.BatteryState.FULL:
+      return 'Full (plugged in)';
+    case Battery.BatteryState.UNPLUGGED:
+      return 'Unplugged';
+    default:
+      return 'reported in payload';
+  }
+}
+
 export default function StatusScreen() {
   const [connectionState, setConnectionState] =
     useState<ConnectionState>('unconfigured');
   const [lastUploadTst, setLastUploadTst] = useState<number | null>(null);
   const [queuedCount, setQueuedCount] = useState<number>(0);
   const [batteryPct, setBatteryPct] = useState<number | null>(null);
+  const [batteryState, setBatteryState] = useState<Battery.BatteryState>(
+    Battery.BatteryState.UNKNOWN
+  );
   const [motionState, setMotionState] = useState<'moving' | 'stationary'>(
     'stationary'
   );
+  const [remoteOverride, setRemoteOverride] =
+    useState<RemoteTrackingOverride | null>(null);
   const [trackingActive, setTrackingActive] = useState(false);
   const [sending, setSending] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const refreshStatus = useCallback(async () => {
-    const [config, net, queue, lastTst, batt, motion, prefs, taskRunning] =
-      await Promise.all([
-        loadSecureConfig(),
-        Network.getNetworkStateAsync(),
-        getQueuedCount(),
-        getLastUploadTimestamp(),
-        Battery.getBatteryLevelAsync().catch(() => -1),
-        getLastMotionState(),
-        loadPreferences(),
-        isBackgroundTrackingActive(),
-      ]);
+    const [
+      config,
+      net,
+      queue,
+      lastTst,
+      batt,
+      battState,
+      motion,
+      remote,
+      prefs,
+      taskRunning,
+    ] = await Promise.all([
+      loadSecureConfig(),
+      Network.getNetworkStateAsync(),
+      getQueuedCount(),
+      getLastUploadTimestamp(),
+      Battery.getBatteryLevelAsync().catch(() => -1),
+      Battery.getBatteryStateAsync().catch(() => Battery.BatteryState.UNKNOWN),
+      getLastMotionState(),
+      getRemoteTrackingOverride(),
+      loadPreferences(),
+      isBackgroundTrackingActive(),
+    ]);
 
     setQueuedCount(queue);
     setLastUploadTst(lastTst);
     setBatteryPct(batt >= 0 ? Math.round(batt * 100) : null);
+    setBatteryState(battState);
     setMotionState(motion);
+    setRemoteOverride(remote);
     setTrackingActive(taskRunning);
 
     if (!config) {
@@ -147,7 +183,12 @@ export default function StatusScreen() {
         </View>
         <Text style={styles.metaText}>
           Background Service: {trackingActive ? 'Running' : 'Stopped'} (
-          {motionState === 'moving' ? 'High-Frequency' : 'Battery-Saving'})
+          {remoteOverride?.mode === 'move'
+            ? 'Live — Remote'
+            : motionState === 'moving'
+              ? 'High-Frequency'
+              : 'Battery-Saving'}
+          )
         </Text>
       </View>
 
@@ -162,7 +203,7 @@ export default function StatusScreen() {
           <Text style={styles.statValue}>
             {batteryPct !== null ? `${batteryPct}%` : '--'}
           </Text>
-          <Text style={styles.statHint}>reported in payload</Text>
+          <Text style={styles.statHint}>{getBatteryStateLabel(batteryState)}</Text>
         </View>
       </View>
 

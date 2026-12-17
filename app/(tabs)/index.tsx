@@ -3,6 +3,8 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -17,6 +19,7 @@ export default function MapScreen() {
   const webViewRef = useRef<WebView>(null);
   const [dashboardUrl, setDashboardUrl] = useState<string>('');
   const [loading, setLoading] = useState(true);
+  const [canGoBack, setCanGoBack] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -26,6 +29,20 @@ export default function MapScreen() {
         setLoading(false);
       })();
     }, [])
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS !== 'android') return undefined;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (canGoBack && webViewRef.current) {
+          webViewRef.current.goBack();
+          return true;
+        }
+        return false;
+      });
+      return () => sub.remove();
+    }, [canGoBack])
   );
 
   if (loading) {
@@ -62,6 +79,7 @@ export default function MapScreen() {
         domStorageEnabled={true}
         javaScriptEnabled={true}
         allowsInlineMediaPlayback={true}
+        onNavigationStateChange={(navState) => setCanGoBack(navState.canGoBack)}
         startInLoadingState={true}
         renderLoading={() => (
           <View style={styles.webviewLoader}>
@@ -119,11 +137,11 @@ const styles = StyleSheet.create({
   btnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 14 },
   reloadFab: {
     position: 'absolute',
-    right: 16,
+    left: 16,
     bottom: 16,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     backgroundColor: 'rgba(15, 23, 42, 0.85)',
     borderWidth: 1,
     borderColor: '#334155',

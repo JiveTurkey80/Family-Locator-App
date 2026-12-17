@@ -134,12 +134,26 @@ export async function encryptOwnTracksPayload(
 }
 
 /**
- * Decrypts an OwnTracks encrypted payload (useful for local verification/tests).
+ * Type guard for an OwnTracks encrypted envelope.
  */
-export async function decryptOwnTracksPayload(
+export function isEncryptedPayload(
+  value: unknown
+): value is OwnTracksEncryptedPayload {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<string, unknown>)._type === 'encrypted' &&
+    typeof (value as Record<string, unknown>).data === 'string'
+  );
+}
+
+/**
+ * Decrypts an OwnTracks encrypted envelope and parses its UTF-8 JSON body.
+ */
+export async function decryptOwnTracksJson<T = unknown>(
   encrypted: OwnTracksEncryptedPayload,
   rawKey: string
-): Promise<OwnTracksLocationPayload> {
+): Promise<T> {
   await ready;
 
   const keyBytes = normalizeSecretKey(rawKey);
@@ -152,5 +166,15 @@ export async function decryptOwnTracksPayload(
   const ciphertext = combined.slice(crypto_secretbox_NONCEBYTES);
   const plaintext = crypto_secretbox_open_easy(ciphertext, nonce, keyBytes);
 
-  return JSON.parse(new TextDecoder().decode(plaintext)) as OwnTracksLocationPayload;
+  return JSON.parse(new TextDecoder().decode(plaintext)) as T;
+}
+
+/**
+ * Decrypts an OwnTracks encrypted location payload (useful for local verification/tests).
+ */
+export async function decryptOwnTracksPayload(
+  encrypted: OwnTracksEncryptedPayload,
+  rawKey: string
+): Promise<OwnTracksLocationPayload> {
+  return decryptOwnTracksJson<OwnTracksLocationPayload>(encrypted, rawKey);
 }

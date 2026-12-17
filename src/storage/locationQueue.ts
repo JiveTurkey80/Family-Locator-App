@@ -75,11 +75,31 @@ export async function deleteQueuedLocation(id: number): Promise<void> {
   await db.runAsync(`DELETE FROM location_queue WHERE id = ?`, [id]);
 }
 
+export async function deleteQueuedLocations(ids: number[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  const placeholders = ids.map(() => '?').join(', ');
+  await db.runAsync(
+    `DELETE FROM location_queue WHERE id IN (${placeholders})`,
+    ids
+  );
+}
+
 export async function incrementQueuedAttempts(id: number): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `UPDATE location_queue SET attempts = attempts + 1 WHERE id = ?`,
     [id]
+  );
+}
+
+export async function incrementQueuedAttemptsBatch(ids: number[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  const placeholders = ids.map(() => '?').join(', ');
+  await db.runAsync(
+    `UPDATE location_queue SET attempts = attempts + 1 WHERE id IN (${placeholders})`,
+    ids
   );
 }
 
