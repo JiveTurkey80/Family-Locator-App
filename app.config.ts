@@ -4,7 +4,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'Family Locator',
   slug: 'family-locator-app',
-  version: '1.1.2',
+  version: '1.1.3',
   orientation: 'portrait',
   scheme: ['familylocator', 'owntracks'],
   userInterfaceStyle: 'automatic',
@@ -55,6 +55,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     'expo-secure-store',
     'expo-sqlite',
     'react-native-libsodium',
+    './plugins/withBackgroundLocationUpdates',
     [
       'expo-location',
       {
