@@ -5,6 +5,8 @@ import type {
 } from '../types/location';
 
 const DB_NAME = 'family_locator.db';
+const MAX_QUEUE_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAX_QUEUE_ROWS = 2000;
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
@@ -30,6 +32,36 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
   return dbPromise;
 }
 
+export async function pruneLocationQueue(): Promise<number> {
+  const db = await getDb();
+  const cutoffMs = Date.now() - MAX_QUEUE_AGE_MS;
+  const ageRes = await db.runAsync(
+    `DELETE FROM location_queue WHERE created_at < ?`,
+    [cutoffMs]
+  );
+
+  let capDeleted = 0;
+  const countRow = await db.getFirstAsync<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM location_queue`
+  );
+  const total = countRow?.count ?? 0;
+  if (total > MAX_QUEUE_ROWS) {
+    const excess = total - MAX_QUEUE_ROWS;
+    const capRes = await db.runAsync(
+      `DELETE FROM location_queue
+       WHERE id IN (
+         SELECT id FROM location_queue
+         ORDER BY tst ASC, id ASC
+         LIMIT ?
+       )`,
+      [excess]
+    );
+    capDeleted = capRes.changes;
+  }
+
+  return ageRes.changes + capDeleted;
+}
+
 export async function enqueueEncryptedLocation(
   tst: number,
   payload: OwnTracksEncryptedPayload
@@ -40,6 +72,7 @@ export async function enqueueEncryptedLocation(
      VALUES (?, ?, ?, 0)`,
     [tst, JSON.stringify(payload), Date.now()]
   );
+  await pruneLocationQueue();
   return result.lastInsertRowId;
 }
 

@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type {
   AppPreferences,
+  OwnTracksWaypoint,
   RemoteTrackingOverride,
   TrackingSensitivity,
 } from '../types/location';
@@ -12,6 +13,11 @@ const KEY_LAST_UPLOAD_TST = 'fl_last_upload_tst';
 const KEY_LAST_MOTION_STATE = 'fl_last_motion_state';
 const KEY_LOW_SPEED_SINCE = 'fl_low_speed_since';
 const KEY_REMOTE_OVERRIDE = 'fl_remote_override';
+const KEY_WAYPOINTS = 'fl_waypoints';
+const KEY_LAST_ENCRYPTED_REPLY_AT = 'fl_last_encrypted_reply_at';
+const KEY_CONSECUTIVE_EMPTY_REPLIES = 'fl_consecutive_empty_replies';
+const KEY_QUEUE_NEXT_RETRY_AT = 'fl_queue_next_retry_at';
+const KEY_QUEUE_BACKOFF_FAILURES = 'fl_queue_backoff_failures';
 
 const DEFAULT_PREFERENCES: AppPreferences = {
   haDashboardUrl: '',
@@ -114,4 +120,108 @@ export async function setRemoteTrackingOverride(
   } else {
     await AsyncStorage.setItem(KEY_REMOTE_OVERRIDE, JSON.stringify(override));
   }
+}
+
+export async function getWaypoints(): Promise<OwnTracksWaypoint[]> {
+  const raw = await AsyncStorage.getItem(KEY_WAYPOINTS);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (wp): wp is OwnTracksWaypoint =>
+        typeof wp === 'object' &&
+        wp !== null &&
+        typeof wp.desc === 'string' &&
+        typeof wp.lat === 'number' &&
+        typeof wp.lon === 'number' &&
+        typeof wp.rad === 'number'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function setWaypoints(waypoints: OwnTracksWaypoint[]): Promise<void> {
+  await AsyncStorage.setItem(KEY_WAYPOINTS, JSON.stringify(waypoints));
+}
+
+export interface ServerReplyHealth {
+  lastEncryptedReplyAt: number | null;
+  consecutiveEmptyReplies: number;
+}
+
+export async function getServerReplyHealth(): Promise<ServerReplyHealth> {
+  const [lastStr, emptyStr] = await Promise.all([
+    AsyncStorage.getItem(KEY_LAST_ENCRYPTED_REPLY_AT),
+    AsyncStorage.getItem(KEY_CONSECUTIVE_EMPTY_REPLIES),
+  ]);
+  const last = lastStr ? Number(lastStr) : null;
+  const empty = emptyStr ? Number(emptyStr) : 0;
+  return {
+    lastEncryptedReplyAt: last !== null && Number.isFinite(last) ? last : null,
+    consecutiveEmptyReplies: Number.isFinite(empty) && empty > 0 ? empty : 0,
+  };
+}
+
+export async function recordEncryptedServerReply(): Promise<void> {
+  await Promise.all([
+    AsyncStorage.setItem(KEY_LAST_ENCRYPTED_REPLY_AT, String(Date.now())),
+    AsyncStorage.setItem(KEY_CONSECUTIVE_EMPTY_REPLIES, '0'),
+  ]);
+}
+
+export async function recordEmptyServerReply(): Promise<void> {
+  const current = await getServerReplyHealth();
+  await AsyncStorage.setItem(
+    KEY_CONSECUTIVE_EMPTY_REPLIES,
+    String(current.consecutiveEmptyReplies + 1)
+  );
+}
+
+export async function resetServerReplyHealth(): Promise<void> {
+  await Promise.all([
+    AsyncStorage.removeItem(KEY_LAST_ENCRYPTED_REPLY_AT),
+    AsyncStorage.removeItem(KEY_CONSECUTIVE_EMPTY_REPLIES),
+  ]);
+}
+
+export interface QueueBackoffState {
+  nextRetryAt: number;
+  consecutiveFailures: number;
+}
+
+export async function getQueueBackoffState(): Promise<QueueBackoffState> {
+  const [nextStr, failStr] = await Promise.all([
+    AsyncStorage.getItem(KEY_QUEUE_NEXT_RETRY_AT),
+    AsyncStorage.getItem(KEY_QUEUE_BACKOFF_FAILURES),
+  ]);
+  const nextRetryAt = nextStr ? Number(nextStr) : 0;
+  const consecutiveFailures = failStr ? Number(failStr) : 0;
+  return {
+    nextRetryAt: Number.isFinite(nextRetryAt) ? nextRetryAt : 0,
+    consecutiveFailures:
+      Number.isFinite(consecutiveFailures) && consecutiveFailures > 0
+        ? consecutiveFailures
+        : 0,
+  };
+}
+
+export async function setQueueBackoffState(
+  state: QueueBackoffState
+): Promise<void> {
+  await Promise.all([
+    AsyncStorage.setItem(KEY_QUEUE_NEXT_RETRY_AT, String(state.nextRetryAt)),
+    AsyncStorage.setItem(
+      KEY_QUEUE_BACKOFF_FAILURES,
+      String(state.consecutiveFailures)
+    ),
+  ]);
+}
+
+export async function resetQueueBackoffState(): Promise<void> {
+  await Promise.all([
+    AsyncStorage.removeItem(KEY_QUEUE_NEXT_RETRY_AT),
+    AsyncStorage.removeItem(KEY_QUEUE_BACKOFF_FAILURES),
+  ]);
 }

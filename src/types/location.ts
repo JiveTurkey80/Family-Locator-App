@@ -24,6 +24,54 @@ export interface OwnTracksLocationPayload {
   conn?: 'w' | 'm' | 'o';
 }
 
+export interface OwnTracksWaypoint {
+  desc: string;
+  lat: number;
+  lon: number;
+  rad: number;
+  tst?: number;
+}
+
+export interface OwnTracksTransitionPayload {
+  _type: 'transition';
+  event: 'enter' | 'leave';
+  desc: string;
+  lat: number;
+  lon: number;
+  tst: number;
+  wtst?: number;
+  acc?: number;
+  batt?: number;
+  bs?: OwnTracksBatteryStatus;
+  t?: OwnTracksTrigger;
+  tid?: string;
+  conn?: 'w' | 'm' | 'o';
+}
+
+export interface OwnTracksStatusPayload {
+  _type: 'status';
+  iOS?: {
+    locationManagerAuthorizationStatus:
+      | 'kCLAuthorizationStatusAuthorizedAlways'
+      | 'kCLAuthorizationStatusAuthorizedWhenInUse'
+      | 'kCLAuthorizationStatusDenied'
+      | 'kCLAuthorizationStatusNotDetermined';
+    locationServicesEnabled: boolean;
+  };
+  android?: {
+    loc: number;
+    permissionLocation: boolean;
+    permissionBackgroundLocation: boolean;
+    locationServicesEnabled: boolean;
+    notificationPermission?: boolean;
+  };
+}
+
+export type OwnTracksOutgoingPayload =
+  | OwnTracksLocationPayload
+  | OwnTracksTransitionPayload
+  | OwnTracksStatusPayload;
+
 export interface OwnTracksRemoteConfiguration {
   _type?: 'configuration';
   monitoring?: number;

@@ -9,6 +9,7 @@ import {
 import type {
   OwnTracksEncryptedPayload,
   OwnTracksLocationPayload,
+  OwnTracksOutgoingPayload,
 } from '../types/location';
 
 const BASE64_CHARS =
@@ -67,39 +68,15 @@ export function base64ToUint8Array(input: string): Uint8Array {
   return bytes;
 }
 
-function hexToUint8Array(hex: string): Uint8Array {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return bytes;
-}
-
 /**
  * Normalizes a shared secret into a 32-byte key for XSalsa20-Poly1305:
- * - 64-char hex string -> 32 raw bytes
- * - Base64 / Base64url string decoding to 32 bytes -> 32 raw bytes
- * - UTF-8 passphrase -> zero-padded (or truncated) to 32 bytes per OwnTracks spec
+ * Always uses the key's UTF-8 bytes truncated or zero-padded to 32 bytes,
+ * matching OwnTracks and Family Locator's crypto.py exactly.
  */
 export function normalizeSecretKey(rawKey: string): Uint8Array {
   const trimmed = rawKey.trim();
   if (!trimmed) {
     throw new Error('Encryption key is empty');
-  }
-
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
-    return hexToUint8Array(trimmed);
-  }
-
-  if (/^[A-Za-z0-9+/_-]{43,44}={0,2}$/.test(trimmed)) {
-    try {
-      const decoded = base64ToUint8Array(trimmed);
-      if (decoded.length === crypto_secretbox_KEYBYTES) {
-        return decoded;
-      }
-    } catch {
-      // Fall through to UTF-8 passphrase normalization
-    }
   }
 
   const utf8Bytes = new TextEncoder().encode(trimmed);
@@ -109,11 +86,12 @@ export function normalizeSecretKey(rawKey: string): Uint8Array {
 }
 
 /**
- * Encrypts an OwnTracks location payload using libsodium crypto_secretbox_easy
- * with a random 24-byte nonce prepended to the ciphertext, Base64-encoded.
+ * Encrypts an OwnTracks outgoing payload (location, transition, or status)
+ * using libsodium crypto_secretbox_easy with a random 24-byte nonce prepended
+ * to the ciphertext, Base64-encoded.
  */
 export async function encryptOwnTracksPayload(
-  payload: OwnTracksLocationPayload,
+  payload: OwnTracksOutgoingPayload,
   rawKey: string
 ): Promise<OwnTracksEncryptedPayload> {
   await ready;

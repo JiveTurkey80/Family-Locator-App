@@ -1,9 +1,19 @@
 import { base64ToUint8Array } from '../crypto/owntracksCrypto';
-import type { SecureAppConfig } from '../types/location';
+import type { OwnTracksWaypoint, SecureAppConfig } from '../types/location';
 
 export interface ParsedSetupResult {
   config: SecureAppConfig;
   haDashboardUrl?: string;
+  waypoints?: OwnTracksWaypoint[];
+}
+
+interface RawWaypoint {
+  _type?: string;
+  desc?: unknown;
+  lat?: unknown;
+  lon?: unknown;
+  rad?: unknown;
+  tst?: unknown;
 }
 
 interface OwnTracksConfigJson {
@@ -15,6 +25,7 @@ interface OwnTracksConfigJson {
   tid?: string;
   haUrl?: string;
   dashboardUrl?: string;
+  waypoints?: RawWaypoint[];
 }
 
 function decodeBase64Utf8(b64: string): string {
@@ -31,9 +42,50 @@ function deriveHaDashboardUrl(webhookUrl: string): string | undefined {
   }
 }
 
-function parseOtrcObject(obj: OwnTracksConfigJson): ParsedSetupResult | null {
+function parseWaypoints(raw: unknown): OwnTracksWaypoint[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: OwnTracksWaypoint[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) continue;
+    const wp = item as RawWaypoint;
+    const desc = typeof wp.desc === 'string' ? wp.desc.trim() : '';
+    const lat = typeof wp.lat === 'number' ? wp.lat : Number(wp.lat);
+    const lon = typeof wp.lon === 'number' ? wp.lon : Number(wp.lon);
+    const rad = typeof wp.rad === 'number' ? wp.rad : Number(wp.rad);
+    const tst =
+      wp.tst !== undefined && Number.isFinite(Number(wp.tst))
+        ? Math.floor(Number(wp.tst))
+        : undefined;
+
+    // Skip +follow (managed dynamically on iOS) and invalid coordinates/radii.
+    if (
+      !desc ||
+      desc === '+follow' ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      !Number.isFinite(rad) ||
+      rad <= 0
+    ) {
+      continue;
+    }
+
+    out.push({
+      desc,
+      lat,
+      lon,
+      rad: Math.max(50, Math.round(rad)),
+      ...(tst !== undefined && { tst }),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseOtrcObject(
+  obj: OwnTracksConfigJson,
+  fallbackKey?: string
+): ParsedSetupResult | null {
   const webhookUrl = obj.url?.trim();
-  const encryptionKey = obj.encryptionKey?.trim();
+  const encryptionKey = obj.encryptionKey?.trim() || fallbackKey?.trim();
   if (!webhookUrl || !encryptionKey) {
     return null;
   }
@@ -50,6 +102,7 @@ function parseOtrcObject(obj: OwnTracksConfigJson): ParsedSetupResult | null {
       obj.dashboardUrl?.trim() ||
       obj.haUrl?.trim() ||
       deriveHaDashboardUrl(webhookUrl),
+    waypoints: parseWaypoints(obj.waypoints),
   };
 }
 
@@ -72,11 +125,20 @@ function parseQueryAndFragment(raw: string): Record<string, string> {
   return params;
 }
 
+function extractFragmentKey(fragmentParams: Record<string, string>): string | undefined {
+  return (
+    fragmentParams.k ||
+    fragmentParams.key ||
+    fragmentParams.encryptionKey ||
+    fragmentParams._raw
+  )?.trim() || undefined;
+}
+
 /**
- * Parses:
+ * Synchronously parses:
  * 1. Raw `.otrc` JSON string (`{ "_type": "configuration", "url": "...", "encryptionKey": "..." }`)
- * 2. OwnTracks inline link (`owntracks:///config?inline=<base64-json>`)
- * 3. `familylocator://` or `https://` setup URLs with `#` fragment key & query params
+ * 2. OwnTracks inline link (`owntracks:///config?inline=<base64-json>[#k=<key>]`)
+ * 3. `familylocator://` or `https://` setup URLs with `?url=` & `#` fragment key
  */
 export function parseSetupInput(input: string): ParsedSetupResult | null {
   const trimmed = input.trim();
@@ -103,21 +165,19 @@ export function parseSetupInput(input: string): ParsedSetupResult | null {
 
     const queryParams = parseQueryAndFragment(queryRaw);
     const fragmentParams = parseQueryAndFragment(fragmentRaw);
+    const fragmentKey = extractFragmentKey(fragmentParams);
 
-    // 2a. OwnTracks inline config: owntracks:///config?inline=<base64>
+    // 2a. OwnTracks inline config: owntracks:///config?inline=<base64>[#k=<key>]
     if (queryParams.inline) {
       const decodedJson = decodeBase64Utf8(queryParams.inline);
       const parsed = JSON.parse(decodedJson) as OwnTracksConfigJson;
-      const result = parseOtrcObject(parsed);
+      const result = parseOtrcObject(parsed, fragmentKey);
       if (result) {
-        if (!result.config.encryptionKey && (fragmentParams.key || fragmentParams._raw)) {
-          result.config.encryptionKey = fragmentParams.key || fragmentParams._raw;
-        }
         return result;
       }
     }
 
-    // 2b. familylocator:// or https:// setup link with #fragment key
+    // 2b. familylocator:// or https:// setup link with explicit url/webhook & key
     const webhookUrl =
       queryParams.url ||
       queryParams.webhook ||
@@ -125,10 +185,9 @@ export function parseSetupInput(input: string): ParsedSetupResult | null {
       fragmentParams.webhook;
 
     const encryptionKey =
-      fragmentParams.key ||
-      fragmentParams.k ||
-      fragmentParams._raw ||
+      fragmentKey ||
       queryParams.key ||
+      queryParams.k ||
       queryParams.encryptionKey;
 
     if (webhookUrl && encryptionKey) {
@@ -150,4 +209,95 @@ export function parseSetupInput(input: string): ParsedSetupResult | null {
   }
 
   return null;
+}
+
+function extractConfigFromSetupHtml(
+  htmlText: string,
+  fragmentKey?: string
+): ParsedSetupResult | null {
+  // 1. Prefer the embedded JS object emitted by Clan Radar's page.py:
+  //    var c={...};if(!k)return;
+  const scriptMatch = htmlText.match(/var\s+c\s*=\s*(\{[\s\S]*?\})\s*;\s*if\s*\(\s*!k\s*\)/);
+  if (scriptMatch?.[1]) {
+    try {
+      const jsonStr = scriptMatch[1].replace(/<\\\//g, '</');
+      const parsed = JSON.parse(jsonStr) as OwnTracksConfigJson;
+      const result = parseOtrcObject(parsed, fragmentKey);
+      if (result) return result;
+    } catch {
+      // Fall through to inline link extraction
+    }
+  }
+
+  // 2. Fallback: extract owntracks:///config?inline=... from the connect button href
+  const inlineMatch = htmlText.match(/owntracks:\/\/\/config\?inline=([^"'\s<>]+)/i);
+  if (inlineMatch?.[1]) {
+    const inlineVal = inlineMatch[1].replace(/&amp;/g, '&');
+    const synthetic = fragmentKey
+      ? `owntracks:///config?inline=${inlineVal}#k=${encodeURIComponent(fragmentKey)}`
+      : `owntracks:///config?inline=${inlineVal}`;
+    const result = parseSetupInput(synthetic);
+    if (result) return result;
+  }
+
+  return null;
+}
+
+/**
+ * Resolves any setup input, including fetching a Clan Radar / Family Locator
+ * HTTPS setup webpage (`https://.../setup/#k=<key>`). The `#k=` fragment is
+ * stripped before fetching so the encryption key never leaves the device.
+ */
+export async function resolveSetupInput(
+  input: string
+): Promise<ParsedSetupResult | null> {
+  const direct = parseSetupInput(input);
+  if (direct) return direct;
+
+  const trimmed = input.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
+
+  try {
+    const hashIdx = trimmed.indexOf('#');
+    const fetchUrl = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const fragmentRaw = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+    const fragmentParams = parseQueryAndFragment(fragmentRaw);
+    const fragmentKey = extractFragmentKey(fragmentParams);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12_000);
+    let bodyText = '';
+    let contentType = '';
+    try {
+      const response = await fetch(fetchUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json, text/html;q=0.9, */*;q=0.8',
+        },
+        signal: controller.signal,
+      });
+      if (!response.ok) return null;
+      contentType = response.headers.get('content-type') ?? '';
+      bodyText = await response.text();
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    const trimmedBody = bodyText.trim();
+    if (contentType.includes('application/json') || trimmedBody.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmedBody) as OwnTracksConfigJson;
+        const result = parseOtrcObject(parsed, fragmentKey);
+        if (result) return result;
+      } catch {
+        // Fall through to HTML parsing
+      }
+    }
+
+    return extractConfigFromSetupHtml(bodyText, fragmentKey);
+  } catch {
+    return null;
+  }
 }

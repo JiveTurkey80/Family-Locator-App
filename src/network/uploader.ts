@@ -3,7 +3,7 @@ import * as Battery from 'expo-battery';
 import Constants from 'expo-constants';
 import * as Location from 'expo-location';
 import * as Network from 'expo-network';
-import { Platform } from 'react-native';
+import { PermissionsAndroid, Platform } from 'react-native';
 import {
   decryptOwnTracksJson,
   encryptOwnTracksPayload,
@@ -15,19 +15,33 @@ import {
   getQueuedCount,
   getQueuedLocations,
   incrementQueuedAttemptsBatch,
+  pruneLocationQueue,
 } from '../storage/locationQueue';
-import { setLastUploadTimestamp } from '../storage/preferences';
+import {
+  getQueueBackoffState,
+  recordEmptyServerReply,
+  recordEncryptedServerReply,
+  resetQueueBackoffState,
+  setLastUploadTimestamp,
+  setQueueBackoffState,
+} from '../storage/preferences';
 import { loadSecureConfig } from '../storage/secureConfig';
 import type {
   OwnTracksBatteryStatus,
   OwnTracksCommandMessage,
   OwnTracksLocationPayload,
+  OwnTracksStatusPayload,
+  OwnTracksTransitionPayload,
   OwnTracksTrigger,
+  OwnTracksWaypoint,
 } from '../types/location';
 
 export type ServerCommandHandler = (
   commands: OwnTracksCommandMessage[]
 ) => Promise<void> | void;
+
+const BACKOFF_BASE_MS = 30_000; // 30s -> 60s -> 120s -> 240s -> 480s -> 900s cap
+const BACKOFF_MAX_MS = 15 * 60 * 1000; // 15 minutes
 
 let isFlushing = false;
 let serverCommandHandler: ServerCommandHandler | null = null;
@@ -36,6 +50,11 @@ export function registerServerCommandHandler(
   handler: ServerCommandHandler | null
 ): void {
   serverCommandHandler = handler;
+}
+
+function computeBackoffMs(consecutiveFailures: number): number {
+  const exp = Math.min(Math.max(consecutiveFailures - 1, 0), 6);
+  return Math.min(BACKOFF_BASE_MS * Math.pow(2, exp), BACKOFF_MAX_MS);
 }
 
 function buildUserAgent(): string {
@@ -101,20 +120,32 @@ function isCommandMessage(value: unknown): value is OwnTracksCommandMessage {
   );
 }
 
-async function extractEncryptedCommands(
+interface ParsedReplyResult {
+  decryptedValidEnvelope: boolean;
+  commands: OwnTracksCommandMessage[];
+}
+
+async function parseEncryptedServerReply(
   rawText: string,
   encryptionKey: string
-): Promise<OwnTracksCommandMessage[]> {
-  if (!rawText.trim()) return [];
+): Promise<ParsedReplyResult> {
+  if (!rawText.trim()) {
+    return { decryptedValidEnvelope: false, commands: [] };
+  }
   try {
     const parsed: unknown = JSON.parse(rawText);
     // Only act on commands authenticated inside an encrypted secretbox envelope.
-    if (!isEncryptedPayload(parsed)) return [];
+    if (!isEncryptedPayload(parsed)) {
+      return { decryptedValidEnvelope: false, commands: [] };
+    }
     const inner = await decryptOwnTracksJson<unknown>(parsed, encryptionKey);
     const items = Array.isArray(inner) ? inner : [inner];
-    return items.filter(isCommandMessage);
+    return {
+      decryptedValidEnvelope: true,
+      commands: items.filter(isCommandMessage),
+    };
   } catch {
-    return [];
+    return { decryptedValidEnvelope: false, commands: [] };
   }
 }
 
@@ -164,8 +195,131 @@ export async function buildAndEnqueueLocation(
   return enqueueEncryptedLocation(tst, encrypted);
 }
 
+export async function buildAndEnqueueTransition(
+  event: 'enter' | 'leave',
+  waypoint: OwnTracksWaypoint,
+  location?: Location.LocationObject | null
+): Promise<number> {
+  const config = await loadSecureConfig();
+  if (!config) {
+    throw new Error('App is not configured with webhook URL and encryption key.');
+  }
+
+  const [batt, bs, conn] = await Promise.all([
+    getBatteryPercentage(),
+    getBatteryStatus(),
+    getConnectionCode(),
+  ]);
+
+  const tst = location
+    ? Math.floor(location.timestamp / 1000)
+    : Math.floor(Date.now() / 1000);
+
+  const payload: OwnTracksTransitionPayload = {
+    _type: 'transition',
+    event,
+    desc: waypoint.desc,
+    lat: location ? location.coords.latitude : waypoint.lat,
+    lon: location ? location.coords.longitude : waypoint.lon,
+    tst,
+    t: 'c',
+    ...(waypoint.tst !== undefined && { wtst: waypoint.tst }),
+    ...(location?.coords.accuracy != null && {
+      acc: Math.round(location.coords.accuracy),
+    }),
+    ...(conn !== undefined && { conn }),
+    ...(batt !== undefined && { batt }),
+    ...(bs !== undefined && { bs }),
+    ...(config.tid && { tid: config.tid }),
+  };
+
+  const encrypted = await encryptOwnTracksPayload(payload, config.encryptionKey);
+  return enqueueEncryptedLocation(tst, encrypted);
+}
+
+/**
+ * Sends an encrypted `_type: "status"` payload reporting location permission and
+ * location-services status so Family Locator can surface "Location off" and
+ * permission diagnostics. Best-effort when online.
+ */
+export async function sendDeviceStatusNow(): Promise<boolean> {
+  try {
+    const config = await loadSecureConfig();
+    if (!config) return false;
+
+    const net = await Network.getNetworkStateAsync();
+    if (net.isConnected === false) return false;
+
+    const [fg, bg, servicesEnabled] = await Promise.all([
+      Location.getForegroundPermissionsAsync(),
+      Location.getBackgroundPermissionsAsync(),
+      Location.hasServicesEnabledAsync().catch(() => true),
+    ]);
+
+    const payload: OwnTracksStatusPayload = { _type: 'status' };
+    if (Platform.OS === 'ios') {
+      let authStatus: NonNullable<
+        OwnTracksStatusPayload['iOS']
+      >['locationManagerAuthorizationStatus'] =
+        'kCLAuthorizationStatusNotDetermined';
+      if (bg.status === 'granted') {
+        authStatus = 'kCLAuthorizationStatusAuthorizedAlways';
+      } else if (fg.status === 'granted') {
+        authStatus = 'kCLAuthorizationStatusAuthorizedWhenInUse';
+      } else if (fg.status === 'denied') {
+        authStatus = 'kCLAuthorizationStatusDenied';
+      }
+      payload.iOS = {
+        locationManagerAuthorizationStatus: authStatus,
+        locationServicesEnabled: servicesEnabled,
+      };
+    } else {
+      const fgGranted = fg.status === 'granted';
+      const bgGranted = bg.status === 'granted';
+      let notificationPermission: boolean | undefined;
+      if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
+        notificationPermission = await PermissionsAndroid.check(
+          PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS
+        ).catch(() => undefined);
+      }
+      payload.android = {
+        loc: !servicesEnabled ? 0 : bgGranted ? 2 : fgGranted ? 1 : 0,
+        permissionLocation: fgGranted,
+        permissionBackgroundLocation: bgGranted,
+        locationServicesEnabled: servicesEnabled,
+        ...(notificationPermission !== undefined && { notificationPermission }),
+      };
+    }
+
+    const encrypted = await encryptOwnTracksPayload(payload, config.encryptionKey);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': buildUserAgent(),
+    };
+    if (config.username) headers['X-Limit-U'] = config.username;
+    if (config.deviceId) headers['X-Limit-D'] = config.deviceId;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const response = await fetch(config.webhookUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(encrypted),
+        signal: controller.signal,
+      });
+      return response.ok;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  } catch {
+    return false;
+  }
+}
+
 export interface FlushQueueOptions {
   processCommands?: boolean;
+  ignoreBackoff?: boolean;
 }
 
 export async function flushLocationQueue(
@@ -179,11 +333,14 @@ export async function flushLocationQueue(
   }
 
   const processCommands = options?.processCommands ?? true;
+  const ignoreBackoff = options?.ignoreBackoff ?? false;
   const collectedCommands: OwnTracksCommandMessage[] = [];
   isFlushing = true;
   let sent = 0;
 
   try {
+    await pruneLocationQueue();
+
     const config = await loadSecureConfig();
     if (!config) {
       return { sent: 0, remaining: await getQueuedCount() };
@@ -192,6 +349,13 @@ export async function flushLocationQueue(
     const net = await Network.getNetworkStateAsync();
     if (net.isConnected === false) {
       return { sent: 0, remaining: await getQueuedCount() };
+    }
+
+    if (!ignoreBackoff) {
+      const backoff = await getQueueBackoffState();
+      if (backoff.nextRetryAt > Date.now()) {
+        return { sent: 0, remaining: await getQueuedCount() };
+      }
     }
 
     const headers: Record<string, string> = {
@@ -224,28 +388,44 @@ export async function flushLocationQueue(
 
         if (!response.ok) {
           await incrementQueuedAttemptsBatch(ids);
+          const prev = await getQueueBackoffState();
+          const failures = prev.consecutiveFailures + 1;
+          await setQueueBackoffState({
+            consecutiveFailures: failures,
+            nextRetryAt: Date.now() + computeBackoffMs(failures),
+          });
           break;
         }
 
-        if (processCommands) {
-          rawReply = await response.text().catch(() => '');
-        }
+        rawReply = await response.text().catch(() => '');
       } catch {
         await incrementQueuedAttemptsBatch(ids);
+        const prev = await getQueueBackoffState();
+        const failures = prev.consecutiveFailures + 1;
+        await setQueueBackoffState({
+          consecutiveFailures: failures,
+          nextRetryAt: Date.now() + computeBackoffMs(failures),
+        });
         break;
       } finally {
         clearTimeout(timeoutId);
       }
 
       await deleteQueuedLocations(ids);
-      await setLastUploadTimestamp(batch[batch.length - 1].tst);
+      await Promise.all([
+        setLastUploadTimestamp(batch[batch.length - 1].tst),
+        resetQueueBackoffState(),
+      ]);
       sent += batch.length;
 
-      if (processCommands && rawReply) {
-        const cmds = await extractEncryptedCommands(rawReply, config.encryptionKey);
-        if (cmds.length > 0) {
-          collectedCommands.push(...cmds);
+      const reply = await parseEncryptedServerReply(rawReply, config.encryptionKey);
+      if (reply.decryptedValidEnvelope) {
+        await recordEncryptedServerReply();
+        if (processCommands && reply.commands.length > 0) {
+          collectedCommands.push(...reply.commands);
         }
+      } else {
+        await recordEmptyServerReply();
       }
     }
   } finally {
@@ -284,6 +464,7 @@ export async function sendCurrentLocationNow(
     await buildAndEnqueueLocation(location, options?.trigger ?? 'u');
     const result = await flushLocationQueue({
       processCommands: options?.processCommands ?? true,
+      ignoreBackoff: true,
     });
     return { ok: result.sent > 0 || result.remaining === 0, ...result };
   } catch (err) {
@@ -300,7 +481,7 @@ export async function sendCurrentLocationNow(
 export function startConnectivityFlushListener(): () => void {
   return NetInfo.addEventListener((state) => {
     if (state.isConnected && state.isInternetReachable !== false) {
-      void flushLocationQueue();
+      void flushLocationQueue({ ignoreBackoff: true });
     }
   });
 }

@@ -4,7 +4,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'Family Locator',
   slug: 'family-locator-app',
-  version: '1.1.3',
+  version: '1.2.0',
   orientation: 'portrait',
   scheme: ['familylocator', 'owntracks'],
   userInterfaceStyle: 'automatic',

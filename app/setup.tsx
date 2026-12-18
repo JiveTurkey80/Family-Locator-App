@@ -11,11 +11,19 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { parseSetupInput } from '../src/linking/parseSetupLink';
+import { resolveSetupInput } from '../src/linking/parseSetupLink';
 import { startBackgroundTracking } from '../src/location/backgroundTask';
 import { requestAllLocationPermissions } from '../src/location/permissions';
-import { loadPreferences, savePreferences } from '../src/storage/preferences';
+import { sendDeviceStatusNow } from '../src/network/uploader';
+import {
+  loadPreferences,
+  resetQueueBackoffState,
+  resetServerReplyHealth,
+  savePreferences,
+  setWaypoints,
+} from '../src/storage/preferences';
 import { loadSecureConfig, saveSecureConfig } from '../src/storage/secureConfig';
+import type { OwnTracksWaypoint } from '../src/types/location';
 
 export default function SetupScreen() {
   const router = useRouter();
@@ -28,7 +36,9 @@ export default function SetupScreen() {
   const [username, setUsername] = useState('');
   const [deviceId, setDeviceId] = useState('');
   const [tid, setTid] = useState('');
+  const [waypoints, setParsedWaypoints] = useState<OwnTracksWaypoint[] | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -50,23 +60,36 @@ export default function SetupScreen() {
     })();
   }, []);
 
-  const applyImportedString = (raw: string) => {
-    const parsed = parseSetupInput(raw);
-    if (!parsed) {
-      Alert.alert(
-        'Unrecognized Format',
-        'Expected an owntracks:///config?inline=... link, familylocator:// setup link, or .otrc JSON.'
-      );
-      return;
-    }
+  const applyImportedString = async (raw: string) => {
+    setParsing(true);
+    try {
+      const parsed = await resolveSetupInput(raw);
+      if (!parsed) {
+        Alert.alert(
+          'Unrecognized Format',
+          'Expected a Family Locator setup link (https://.../setup/#k=...), owntracks:///config?inline=... URI, familylocator:// link, or .otrc JSON.'
+        );
+        return;
+      }
 
-    setWebhookUrl(parsed.config.webhookUrl);
-    setEncryptionKey(parsed.config.encryptionKey);
-    if (parsed.config.username) setUsername(parsed.config.username);
-    if (parsed.config.deviceId) setDeviceId(parsed.config.deviceId);
-    if (parsed.config.tid) setTid(parsed.config.tid);
-    if (parsed.haDashboardUrl) setHaDashboardUrl(parsed.haDashboardUrl);
-    Alert.alert('Parsed Successfully', 'Review the fields below and tap Save.');
+      setWebhookUrl(parsed.config.webhookUrl);
+      setEncryptionKey(parsed.config.encryptionKey);
+      if (parsed.config.username) setUsername(parsed.config.username);
+      if (parsed.config.deviceId) setDeviceId(parsed.config.deviceId);
+      if (parsed.config.tid) setTid(parsed.config.tid);
+      if (parsed.haDashboardUrl) setHaDashboardUrl(parsed.haDashboardUrl);
+      setParsedWaypoints(parsed.waypoints ?? null);
+
+      const wpMsg = parsed.waypoints?.length
+        ? ` Found ${parsed.waypoints.length} zone waypoint(s).`
+        : '';
+      Alert.alert(
+        'Parsed Successfully',
+        `Review the fields below and tap Save.${wpMsg}`
+      );
+    } finally {
+      setParsing(false);
+    }
   };
 
   const handleOpenScanner = async () => {
@@ -101,7 +124,14 @@ export default function SetupScreen() {
         trackingEnabled: true,
       });
 
+      if (waypoints !== null) {
+        await setWaypoints(waypoints);
+      }
+
+      await Promise.all([resetServerReplyHealth(), resetQueueBackoffState()]);
+
       const perms = await requestAllLocationPermissions();
+      void sendDeviceStatusNow();
       if (perms.foregroundGranted && perms.backgroundGranted) {
         await startBackgroundTracking();
       }
@@ -121,13 +151,13 @@ export default function SetupScreen() {
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.sectionTitle}>Import Setup Link or .otrc</Text>
       <Text style={styles.helper}>
-        Paste a Family Locator setup link, an owntracks:///config?inline=... URI, or raw .otrc JSON.
+        Paste a Family Locator setup link (https://…/setup/#k=…), an owntracks:///config?inline=… URI, or raw .otrc JSON.
       </Text>
       <TextInput
         style={[styles.input, styles.multiline]}
         value={importText}
         onChangeText={setImportText}
-        placeholder="owntracks:///config?inline=... or { ... }"
+        placeholder="https://.../setup/#k=... or owntracks:///config?inline=..."
         placeholderTextColor="#64748B"
         multiline
         autoCapitalize="none"
@@ -135,10 +165,13 @@ export default function SetupScreen() {
       />
       <View style={styles.row}>
         <Pressable
-          style={[styles.secondaryBtn, styles.flexBtn]}
-          onPress={() => applyImportedString(importText)}
+          style={[styles.secondaryBtn, styles.flexBtn, parsing && styles.disabledBtn]}
+          onPress={() => void applyImportedString(importText)}
+          disabled={parsing}
         >
-          <Text style={styles.secondaryBtnText}>Parse Input</Text>
+          <Text style={styles.secondaryBtnText}>
+            {parsing ? 'Resolving...' : 'Parse Input'}
+          </Text>
         </Pressable>
         <Pressable
           style={[styles.secondaryBtn, styles.flexBtn]}
@@ -240,7 +273,7 @@ export default function SetupScreen() {
             onBarcodeScanned={({ data }) => {
               setScannerOpen(false);
               setImportText(data);
-              applyImportedString(data);
+              void applyImportedString(data);
             }}
           />
           <Pressable

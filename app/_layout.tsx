@@ -5,10 +5,19 @@ import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect } from 'react';
 import { Alert } from 'react-native';
-import { parseSetupInput } from '../src/linking/parseSetupLink';
+import { resolveSetupInput } from '../src/linking/parseSetupLink';
 import { startBackgroundTracking } from '../src/location/backgroundTask';
-import { startConnectivityFlushListener } from '../src/network/uploader';
-import { loadPreferences, savePreferences } from '../src/storage/preferences';
+import {
+  sendDeviceStatusNow,
+  startConnectivityFlushListener,
+} from '../src/network/uploader';
+import {
+  loadPreferences,
+  resetQueueBackoffState,
+  resetServerReplyHealth,
+  savePreferences,
+  setWaypoints,
+} from '../src/storage/preferences';
 import { loadSecureConfig, saveSecureConfig } from '../src/storage/secureConfig';
 
 export default function RootLayout() {
@@ -19,15 +28,20 @@ export default function RootLayout() {
 
     async function handleIncomingUrl(url: string | null) {
       if (!url) return;
-      const parsed = parseSetupInput(url);
+      const parsed = await resolveSetupInput(url);
       if (!parsed) return;
 
       await saveSecureConfig(parsed.config);
       if (parsed.haDashboardUrl) {
         await savePreferences({ haDashboardUrl: parsed.haDashboardUrl });
       }
+      if (parsed.waypoints) {
+        await setWaypoints(parsed.waypoints);
+      }
+      await Promise.all([resetServerReplyHealth(), resetQueueBackoffState()]);
 
       const prefs = await loadPreferences();
+      void sendDeviceStatusNow();
       if (prefs.trackingEnabled) {
         await startBackgroundTracking(prefs.sensitivity);
       }
@@ -49,6 +63,7 @@ export default function RootLayout() {
       if (!config) {
         router.replace('/setup');
       } else {
+        void sendDeviceStatusNow();
         const prefs = await loadPreferences();
         if (prefs.trackingEnabled) {
           await startBackgroundTracking(prefs.sensitivity);

@@ -3,14 +3,17 @@ import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 import {
   buildAndEnqueueLocation,
+  buildAndEnqueueTransition,
   flushLocationQueue,
   registerServerCommandHandler,
   sendCurrentLocationNow,
+  sendDeviceStatusNow,
 } from '../network/uploader';
 import {
   getLastMotionState,
   getLowSpeedSince,
   getRemoteTrackingOverride,
+  getWaypoints,
   loadPreferences,
   setLastMotionState,
   setLowSpeedSince,
@@ -18,6 +21,7 @@ import {
 } from '../storage/preferences';
 import type {
   OwnTracksCommandMessage,
+  OwnTracksWaypoint,
   RemoteTrackingOverride,
   TrackingSensitivity,
 } from '../types/location';
@@ -26,8 +30,11 @@ export const LOCATION_TASK_NAME = 'family-locator-background-location';
 export const GEOFENCE_TASK_NAME = 'family-locator-ios-follow-geofence';
 
 const FOLLOW_REGION_ID = '+follow';
+const WAYPOINT_PREFIX = 'wp:';
 const FOLLOW_REGION_RADIUS_M = 100; // ~100 m is the smallest radius iOS honours reliably
 const FOLLOW_RECENTER_MIN_M = 75;
+const MAX_IOS_WAYPOINTS = 19; // iOS caps monitored regions at 20 (1 reserved for +follow)
+const MAX_ANDROID_WAYPOINTS = 99; // Android caps monitored geofences at 100
 
 const MOVING_SPEED_THRESHOLD_MPS = 2.5; // ~5.6 mph
 const STATIONARY_SPEED_THRESHOLD_MPS = 1.3; // ~2.9 mph (matches hub.py mph < 3)
@@ -55,48 +62,76 @@ function distanceMeters(
   return 12_742_000 * Math.asin(Math.sqrt(a));
 }
 
-async function updateIosFollowGeofence(
-  latitude: number,
-  longitude: number,
+function waypointRegionId(wp: OwnTracksWaypoint, index: number): string {
+  return `${WAYPOINT_PREFIX}${index}:${wp.desc}`;
+}
+
+export async function syncGeofences(
+  followCenter?: { latitude: number; longitude: number } | null,
   force = false
 ): Promise<void> {
-  if (Platform.OS !== 'ios') return;
-
   try {
-    const [prefs, bg] = await Promise.all([
+    const [prefs, bg, waypoints] = await Promise.all([
       loadPreferences(),
       Location.getBackgroundPermissionsAsync(),
+      getWaypoints(),
     ]);
     if (!prefs.trackingEnabled || bg.status !== 'granted') return;
 
     const alreadyActive = await Location.hasStartedGeofencingAsync(GEOFENCE_TASK_NAME);
-    if (
-      !force &&
-      alreadyActive &&
-      lastGeofenceCenter &&
-      distanceMeters(
-        lastGeofenceCenter.latitude,
-        lastGeofenceCenter.longitude,
-        latitude,
-        longitude
-      ) < FOLLOW_RECENTER_MIN_M
-    ) {
+    const maxWp = Platform.OS === 'ios' ? MAX_IOS_WAYPOINTS : MAX_ANDROID_WAYPOINTS;
+    const regions: Location.LocationRegion[] = waypoints
+      .slice(0, maxWp)
+      .map((wp, idx) => ({
+        identifier: waypointRegionId(wp, idx),
+        latitude: wp.lat,
+        longitude: wp.lon,
+        radius: Math.max(50, wp.rad),
+        notifyOnEnter: true,
+        notifyOnExit: true,
+      }));
+
+    if (Platform.OS === 'ios') {
+      const center = followCenter ?? lastGeofenceCenter;
+      if (center) {
+        if (
+          !force &&
+          alreadyActive &&
+          lastGeofenceCenter &&
+          distanceMeters(
+            lastGeofenceCenter.latitude,
+            lastGeofenceCenter.longitude,
+            center.latitude,
+            center.longitude
+          ) < FOLLOW_RECENTER_MIN_M
+        ) {
+          return;
+        }
+        regions.push({
+          identifier: FOLLOW_REGION_ID,
+          latitude: center.latitude,
+          longitude: center.longitude,
+          radius: FOLLOW_REGION_RADIUS_M,
+          notifyOnEnter: false,
+          notifyOnExit: true,
+        });
+        lastGeofenceCenter = {
+          latitude: center.latitude,
+          longitude: center.longitude,
+        };
+      }
+    }
+
+    if (regions.length === 0) {
+      if (alreadyActive) {
+        await Location.stopGeofencingAsync(GEOFENCE_TASK_NAME);
+      }
       return;
     }
 
-    await Location.startGeofencingAsync(GEOFENCE_TASK_NAME, [
-      {
-        identifier: FOLLOW_REGION_ID,
-        latitude,
-        longitude,
-        radius: FOLLOW_REGION_RADIUS_M,
-        notifyOnEnter: false,
-        notifyOnExit: true,
-      },
-    ]);
-    lastGeofenceCenter = { latitude, longitude };
+    await Location.startGeofencingAsync(GEOFENCE_TASK_NAME, regions);
   } catch {
-    // Best-effort iOS wake-up helper; never block normal location updates.
+    // Best-effort geofence helper; never block normal location updates.
   }
 }
 
@@ -232,12 +267,15 @@ export async function handleServerCommands(
 ): Promise<void> {
   let latestSetConfig: OwnTracksCommandMessage | null = null;
   let shouldReportLocation = false;
+  let shouldReportStatus = false;
 
   for (const cmd of commands) {
     if (cmd.action === 'setConfiguration' && cmd.configuration) {
       latestSetConfig = cmd;
     } else if (cmd.action === 'reportLocation') {
       shouldReportLocation = true;
+    } else if (cmd.action === 'status' || cmd.action === 'reportStatus') {
+      shouldReportStatus = true;
     }
   }
 
@@ -303,6 +341,10 @@ export async function handleServerCommands(
   if (shouldReportLocation && prefs.trackingEnabled) {
     await sendCurrentLocationNow({ trigger: 'r', processCommands: false });
   }
+
+  if (shouldReportStatus) {
+    await sendDeviceStatusNow();
+  }
 }
 
 registerServerCommandHandler(handleServerCommands);
@@ -311,11 +353,7 @@ TaskManager.defineTask<GeofenceTaskPayload>(
   GEOFENCE_TASK_NAME,
   async ({ data, error }) => {
     try {
-      if (
-        error ||
-        Platform.OS !== 'ios' ||
-        data?.eventType !== Location.LocationGeofencingEventType.Exit
-      ) {
+      if (error || !data?.region) {
         return;
       }
 
@@ -323,6 +361,69 @@ TaskManager.defineTask<GeofenceTaskPayload>(
       if (!prefs.trackingEnabled) {
         return;
       }
+
+      const regionId = data.region.identifier ?? '';
+
+      // 1. iOS +follow wake-up geofence
+      if (regionId === FOLLOW_REGION_ID) {
+        if (
+          Platform.OS !== 'ios' ||
+          data.eventType !== Location.LocationGeofencingEventType.Exit
+        ) {
+          return;
+        }
+
+        let loc: Location.LocationObject | null = null;
+        try {
+          loc = await Location.getCurrentPositionAsync({
+            accuracy: Location.Accuracy.Balanced,
+          });
+        } catch {
+          loc = await Location.getLastKnownPositionAsync().catch(() => null);
+        }
+
+        if (loc) {
+          try {
+            await buildAndEnqueueLocation(loc, 'c');
+            await flushLocationQueue();
+          } catch {
+            // Ignore if app is not yet configured
+          }
+          await syncGeofences(
+            { latitude: loc.coords.latitude, longitude: loc.coords.longitude },
+            true
+          );
+        }
+
+        const active = await isBackgroundTrackingActive();
+        if (!active) {
+          await startBackgroundTracking(prefs.sensitivity);
+        }
+        return;
+      }
+
+      // 2. Server waypoint enter/leave transition (Android & iOS)
+      if (
+        data.eventType !== Location.LocationGeofencingEventType.Enter &&
+        data.eventType !== Location.LocationGeofencingEventType.Exit
+      ) {
+        return;
+      }
+
+      const event: 'enter' | 'leave' =
+        data.eventType === Location.LocationGeofencingEventType.Enter
+          ? 'enter'
+          : 'leave';
+
+      const waypoints = await getWaypoints();
+      const matched =
+        waypoints.find((wp, idx) => waypointRegionId(wp, idx) === regionId) ??
+        ({
+          desc: regionId.replace(/^wp:\d+:/, '') || 'Zone',
+          lat: data.region.latitude,
+          lon: data.region.longitude,
+          rad: data.region.radius,
+        } satisfies OwnTracksWaypoint);
 
       let loc: Location.LocationObject | null = null;
       try {
@@ -333,23 +434,19 @@ TaskManager.defineTask<GeofenceTaskPayload>(
         loc = await Location.getLastKnownPositionAsync().catch(() => null);
       }
 
-      if (loc) {
-        try {
-          await buildAndEnqueueLocation(loc, 'c');
-          await flushLocationQueue();
-        } catch {
-          // Ignore if app is not yet configured
-        }
-        await updateIosFollowGeofence(
-          loc.coords.latitude,
-          loc.coords.longitude,
-          true
-        );
+      try {
+        await buildAndEnqueueTransition(event, matched, loc);
+        // Leaving a waypoint prompts Clan Radar to return a live-mode command immediately.
+        await flushLocationQueue({ ignoreBackoff: true });
+      } catch {
+        // Ignore if app is not yet configured
       }
 
-      const active = await isBackgroundTrackingActive();
-      if (!active) {
-        await startBackgroundTracking(prefs.sensitivity);
+      if (event === 'leave') {
+        const active = await isBackgroundTrackingActive();
+        if (!active) {
+          await startBackgroundTracking(prefs.sensitivity);
+        }
       }
     } catch {
       // Never leave a background task promise rejected.
@@ -377,10 +474,10 @@ TaskManager.defineTask<LocationTaskPayload>(
 
       const latestLoc = data.locations[data.locations.length - 1];
       if (Platform.OS === 'ios') {
-        await updateIosFollowGeofence(
-          latestLoc.coords.latitude,
-          latestLoc.coords.longitude
-        );
+        await syncGeofences({
+          latitude: latestLoc.coords.latitude,
+          longitude: latestLoc.coords.longitude,
+        });
       }
 
       const validSpeeds = data.locations
@@ -478,12 +575,17 @@ export async function startBackgroundTracking(
 
   if (Platform.OS === 'ios') {
     const lastKnown = await Location.getLastKnownPositionAsync().catch(() => null);
-    if (lastKnown) {
-      await updateIosFollowGeofence(
-        lastKnown.coords.latitude,
-        lastKnown.coords.longitude
-      );
-    }
+    await syncGeofences(
+      lastKnown
+        ? {
+            latitude: lastKnown.coords.latitude,
+            longitude: lastKnown.coords.longitude,
+          }
+        : null,
+      true
+    );
+  } else {
+    await syncGeofences(null, true);
   }
 
   return true;
@@ -495,12 +597,10 @@ export async function stopBackgroundTracking(): Promise<void> {
   if (isRegistered) {
     await Location.stopLocationUpdatesAsync(LOCATION_TASK_NAME);
   }
-  if (Platform.OS === 'ios') {
-    lastGeofenceCenter = null;
-    const isGeofencing = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK_NAME);
-    if (isGeofencing) {
-      await Location.stopGeofencingAsync(GEOFENCE_TASK_NAME);
-    }
+  lastGeofenceCenter = null;
+  const isGeofencing = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK_NAME);
+  if (isGeofencing) {
+    await Location.stopGeofencingAsync(GEOFENCE_TASK_NAME);
   }
 }
 

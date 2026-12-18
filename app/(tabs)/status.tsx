@@ -21,8 +21,13 @@ import { getQueuedCount } from '../../src/storage/locationQueue';
 import {
   getLastMotionState,
   getLastUploadTimestamp,
+  getQueueBackoffState,
   getRemoteTrackingOverride,
+  getServerReplyHealth,
+  getWaypoints,
   loadPreferences,
+  type QueueBackoffState,
+  type ServerReplyHealth,
 } from '../../src/storage/preferences';
 import { loadSecureConfig } from '../../src/storage/secureConfig';
 import type {
@@ -71,6 +76,15 @@ export default function StatusScreen() {
   const [remoteOverride, setRemoteOverride] =
     useState<RemoteTrackingOverride | null>(null);
   const [trackingActive, setTrackingActive] = useState(false);
+  const [waypointCount, setWaypointCount] = useState(0);
+  const [replyHealth, setReplyHealth] = useState<ServerReplyHealth>({
+    lastEncryptedReplyAt: null,
+    consecutiveEmptyReplies: 0,
+  });
+  const [backoff, setBackoff] = useState<QueueBackoffState>({
+    nextRetryAt: 0,
+    consecutiveFailures: 0,
+  });
   const [sending, setSending] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -86,6 +100,9 @@ export default function StatusScreen() {
       remote,
       prefs,
       taskRunning,
+      waypoints,
+      health,
+      queueBackoff,
     ] = await Promise.all([
       loadSecureConfig(),
       Network.getNetworkStateAsync(),
@@ -97,6 +114,9 @@ export default function StatusScreen() {
       getRemoteTrackingOverride(),
       loadPreferences(),
       isBackgroundTrackingActive(),
+      getWaypoints(),
+      getServerReplyHealth(),
+      getQueueBackoffState(),
     ]);
 
     setQueuedCount(queue);
@@ -106,6 +126,9 @@ export default function StatusScreen() {
     setMotionState(motion);
     setRemoteOverride(remote);
     setTrackingActive(taskRunning);
+    setWaypointCount(waypoints.length);
+    setReplyHealth(health);
+    setBackoff(queueBackoff);
 
     if (!config) {
       setConnectionState('unconfigured');
@@ -147,7 +170,7 @@ export default function StatusScreen() {
   const handleFlushQueue = async () => {
     setSending(true);
     try {
-      const res = await flushLocationQueue();
+      const res = await flushLocationQueue({ ignoreBackoff: true });
       await refreshStatus();
       Alert.alert(
         'Queue Sync',
@@ -159,6 +182,15 @@ export default function StatusScreen() {
   };
 
   const badge = getStateBadge(connectionState);
+  const showUnverifiedWarning =
+    connectionState !== 'unconfigured' &&
+    ((replyHealth.lastEncryptedReplyAt === null &&
+      replyHealth.consecutiveEmptyReplies >= 3) ||
+      replyHealth.consecutiveEmptyReplies >= 15);
+  const backoffRemainingSec =
+    queuedCount > 0 && backoff.nextRetryAt > Date.now()
+      ? Math.ceil((backoff.nextRetryAt - Date.now()) / 1000)
+      : 0;
 
   return (
     <ScrollView
@@ -190,13 +222,33 @@ export default function StatusScreen() {
               : 'Battery-Saving'}
           )
         </Text>
+        {waypointCount > 0 && (
+          <Text style={styles.metaSubText}>
+            Zone Geofences Active: {waypointCount}
+          </Text>
+        )}
       </View>
+
+      {showUnverifiedWarning && (
+        <View style={styles.warningCard}>
+          <Text style={styles.warningTitle}>Check Webhook & Encryption Key</Text>
+          <Text style={styles.warningBody}>
+            The last {replyHealth.consecutiveEmptyReplies} uploads received empty
+            replies from Home Assistant. If you have other family members set up,
+            your setup link or encryption key may be outdated.
+          </Text>
+        </View>
+      )}
 
       <View style={styles.grid}>
         <View style={styles.statBox}>
           <Text style={styles.statLabel}>Offline Queue</Text>
           <Text style={styles.statValue}>{queuedCount}</Text>
-          <Text style={styles.statHint}>points pending</Text>
+          <Text style={styles.statHint}>
+            {backoffRemainingSec > 0
+              ? `retry in ${backoffRemainingSec >= 60 ? `${Math.ceil(backoffRemainingSec / 60)}m` : `${backoffRemainingSec}s`}`
+              : 'points pending'}
+          </Text>
         </View>
         <View style={styles.statBox}>
           <Text style={styles.statLabel}>Battery Level</Text>
@@ -262,6 +314,16 @@ const styles = StyleSheet.create({
   },
   badgeText: { color: '#FFFFFF', fontWeight: '800', fontSize: 13, letterSpacing: 0.8 },
   metaText: { color: '#CBD5E1', fontSize: 13, marginTop: 10 },
+  metaSubText: { color: '#94A3B8', fontSize: 12, marginTop: 4 },
+  warningCard: {
+    backgroundColor: '#451A03',
+    borderRadius: 14,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#D97706',
+  },
+  warningTitle: { color: '#FDE68A', fontSize: 14, fontWeight: '700', marginBottom: 4 },
+  warningBody: { color: '#FEF3C7', fontSize: 13, lineHeight: 18 },
   grid: { flexDirection: 'row', gap: 12 },
   statBox: {
     flex: 1,
