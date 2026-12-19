@@ -20,7 +20,11 @@ import {
   requestAllLocationPermissions,
   type PermissionDiagnostics,
 } from '../../src/location/permissions';
-import { loadPreferences, savePreferences } from '../../src/storage/preferences';
+import {
+  bumpMapCacheClearNonce,
+  loadPreferences,
+  savePreferences,
+} from '../../src/storage/preferences';
 import { loadSecureConfig, saveSecureConfig } from '../../src/storage/secureConfig';
 import type { TrackingSensitivity } from '../../src/types/location';
 
@@ -97,6 +101,14 @@ export default function SettingsScreen() {
     setDiagnostics(await getPermissionDiagnostics());
   };
 
+  const handleClearMapCache = async () => {
+    await bumpMapCacheClearNonce();
+    Alert.alert(
+      'Map Cache Cleared',
+      'Switch back to the Map tab to reload the latest Clan Radar map frontend.'
+    );
+  };
+
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <View style={styles.card}>
@@ -137,7 +149,7 @@ export default function SettingsScreen() {
           style={styles.input}
           value={haDashboardUrl}
           onChangeText={setHaDashboardUrl}
-          placeholder="https://ha.example.com/family-locator"
+          placeholder="https://ha.example.com/clanradar"
           placeholderTextColor="#64748B"
           autoCapitalize="none"
           keyboardType="url"
@@ -177,6 +189,13 @@ export default function SettingsScreen() {
             <Text style={styles.secondaryBtnText}>Import / Update Key</Text>
           </Pressable>
         </View>
+
+        <Pressable
+          style={[styles.secondaryBtn, styles.fullWidthBtn]}
+          onPress={handleClearMapCache}
+        >
+          <Text style={styles.secondaryBtnText}>Clear Map Cache</Text>
+        </Pressable>
       </View>
 
       <View style={styles.card}>
@@ -262,6 +281,7 @@ const styles = StyleSheet.create({
   keyStatusRow: { marginTop: 12 },
   keyStatus: { fontSize: 13, fontWeight: '700' },
   btnRow: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  fullWidthBtn: { marginTop: 10 },
   flex1: { flex: 1 },
   primaryBtn: {
     backgroundColor: '#2563EB',

@@ -18,6 +18,7 @@ const KEY_LAST_ENCRYPTED_REPLY_AT = 'fl_last_encrypted_reply_at';
 const KEY_CONSECUTIVE_EMPTY_REPLIES = 'fl_consecutive_empty_replies';
 const KEY_QUEUE_NEXT_RETRY_AT = 'fl_queue_next_retry_at';
 const KEY_QUEUE_BACKOFF_FAILURES = 'fl_queue_backoff_failures';
+const KEY_MAP_CACHE_CLEAR_NONCE = 'fl_map_cache_clear_nonce';
 
 const DEFAULT_PREFERENCES: AppPreferences = {
   haDashboardUrl: '',
@@ -224,4 +225,17 @@ export async function resetQueueBackoffState(): Promise<void> {
     AsyncStorage.removeItem(KEY_QUEUE_NEXT_RETRY_AT),
     AsyncStorage.removeItem(KEY_QUEUE_BACKOFF_FAILURES),
   ]);
+}
+
+export async function getMapCacheClearNonce(): Promise<number> {
+  const val = await AsyncStorage.getItem(KEY_MAP_CACHE_CLEAR_NONCE);
+  if (!val) return 0;
+  const parsed = Number(val);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export async function bumpMapCacheClearNonce(): Promise<number> {
+  const next = Date.now();
+  await AsyncStorage.setItem(KEY_MAP_CACHE_CLEAR_NONCE, String(next));
+  return next;
 }

@@ -4,9 +4,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'Family Locator',
   slug: 'family-locator-app',
-  version: '1.2.0',
+  version: '1.3.0',
   orientation: 'portrait',
-  scheme: ['familylocator', 'owntracks'],
+  scheme: ['familylocator', 'clanradar', 'owntracks'],
   userInterfaceStyle: 'automatic',
   newArchEnabled: false,
   ios: {
@@ -43,6 +43,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
         autoVerify: false,
         data: [
           { scheme: 'familylocator' },
+          { scheme: 'clanradar' },
           { scheme: 'owntracks', host: 'config' },
           { scheme: 'owntracks', pathPrefix: '/config' },
         ],

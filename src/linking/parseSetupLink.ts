@@ -14,6 +14,7 @@ interface RawWaypoint {
   lon?: unknown;
   rad?: unknown;
   tst?: unknown;
+  rid?: unknown;
 }
 
 interface OwnTracksConfigJson {
@@ -33,10 +34,23 @@ function decodeBase64Utf8(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+function isHostedRelayHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'clanradar.net' ||
+    host.endsWith('.clanradar.net') ||
+    host === 'trailvyu.com' ||
+    host.endsWith('.trailvyu.com')
+  );
+}
+
 function deriveHaDashboardUrl(webhookUrl: string): string | undefined {
   try {
     const parsed = new URL(webhookUrl);
-    return `${parsed.origin}/family-locator`;
+    if (isHostedRelayHost(parsed.hostname)) {
+      return undefined;
+    }
+    return `${parsed.origin}/clanradar`;
   } catch {
     return undefined;
   }
@@ -55,6 +69,10 @@ function parseWaypoints(raw: unknown): OwnTracksWaypoint[] | undefined {
     const tst =
       wp.tst !== undefined && Number.isFinite(Number(wp.tst))
         ? Math.floor(Number(wp.tst))
+        : undefined;
+    const rid =
+      typeof wp.rid === 'string' && wp.rid.trim().length > 0
+        ? wp.rid.trim()
         : undefined;
 
     // Skip +follow (managed dynamically on iOS) and invalid coordinates/radii.
@@ -75,6 +93,7 @@ function parseWaypoints(raw: unknown): OwnTracksWaypoint[] | undefined {
       lon,
       rad: Math.max(50, Math.round(rad)),
       ...(tst !== undefined && { tst }),
+      ...(rid !== undefined && { rid }),
     });
   }
   return out.length > 0 ? out : undefined;

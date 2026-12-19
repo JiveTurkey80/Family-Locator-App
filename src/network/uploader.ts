@@ -19,11 +19,13 @@ import {
 } from '../storage/locationQueue';
 import {
   getQueueBackoffState,
+  getWaypoints,
   recordEmptyServerReply,
   recordEncryptedServerReply,
   resetQueueBackoffState,
   setLastUploadTimestamp,
   setQueueBackoffState,
+  setWaypoints,
 } from '../storage/preferences';
 import { loadSecureConfig } from '../storage/secureConfig';
 import type {
@@ -34,6 +36,8 @@ import type {
   OwnTracksTransitionPayload,
   OwnTracksTrigger,
   OwnTracksWaypoint,
+  OwnTracksWaypointsPayload,
+  OwnTracksWaypointWire,
 } from '../types/location';
 
 export type ServerCommandHandler = (
@@ -312,6 +316,129 @@ export async function sendDeviceStatusNow(): Promise<boolean> {
     } finally {
       clearTimeout(timeoutId);
     }
+  } catch {
+    return false;
+  }
+}
+
+function generateWaypointRid(used: Set<string>): string {
+  for (let i = 0; i < 32; i++) {
+    const rid = Math.floor(Math.random() * 0xffffff)
+      .toString(16)
+      .padStart(6, '0');
+    if (!used.has(rid)) {
+      used.add(rid);
+      return rid;
+    }
+  }
+  return Date.now().toString(16).slice(-6);
+}
+
+/**
+ * Replies to Clan Radar's `cmd: "waypoints"` inventory request with an encrypted
+ * `_type: "waypoints"` payload, and immediately processes any `setWaypoints`
+ * command returned in the encrypted HTTP response.
+ */
+export async function sendWaypointsInventoryNow(): Promise<boolean> {
+  try {
+    const config = await loadSecureConfig();
+    if (!config) return false;
+
+    const net = await Network.getNetworkStateAsync();
+    if (net.isConnected === false) return false;
+
+    const stored = await getWaypoints();
+    const usedRids = new Set<string>(
+      stored.map((wp) => wp.rid).filter((r): r is string => Boolean(r))
+    );
+    const usedTsts = new Set<number>(
+      stored
+        .map((wp) => wp.tst)
+        .filter((t): t is number => typeof t === 'number' && Number.isFinite(t))
+    );
+
+    let mutated = false;
+    let fallbackTst = Math.floor(Date.now() / 1000);
+    const normalized: OwnTracksWaypoint[] = stored.map((wp) => {
+      let tst = wp.tst;
+      if (tst === undefined || !Number.isFinite(tst)) {
+        while (usedTsts.has(fallbackTst)) fallbackTst += 1;
+        tst = fallbackTst;
+        usedTsts.add(tst);
+        mutated = true;
+      } else {
+        tst = Math.floor(tst);
+      }
+
+      let rid = wp.rid;
+      if (Platform.OS === 'ios' && !rid) {
+        rid = generateWaypointRid(usedRids);
+        mutated = true;
+      }
+
+      return {
+        ...wp,
+        tst,
+        ...(rid ? { rid } : {}),
+      };
+    });
+
+    if (mutated) {
+      await setWaypoints(normalized);
+    }
+
+    const wireWaypoints: OwnTracksWaypointWire[] = normalized.map((wp) => ({
+      _type: 'waypoint',
+      desc: wp.desc,
+      lat: wp.lat,
+      lon: wp.lon,
+      rad: wp.rad,
+      tst: wp.tst ?? Math.floor(Date.now() / 1000),
+      ...(Platform.OS === 'ios' && wp.rid ? { rid: wp.rid } : {}),
+    }));
+
+    const payload: OwnTracksWaypointsPayload = {
+      _type: 'waypoints',
+      waypoints: wireWaypoints,
+    };
+
+    const encrypted = await encryptOwnTracksPayload(payload, config.encryptionKey);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': buildUserAgent(),
+    };
+    if (config.username) headers['X-Limit-U'] = config.username;
+    if (config.deviceId) headers['X-Limit-D'] = config.deviceId;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+    let rawReply = '';
+    try {
+      const response = await fetch(config.webhookUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(encrypted),
+        signal: controller.signal,
+      });
+      if (!response.ok) return false;
+      rawReply = await response.text().catch(() => '');
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    const reply = await parseEncryptedServerReply(rawReply, config.encryptionKey);
+    if (reply.decryptedValidEnvelope) {
+      await recordEncryptedServerReply();
+    }
+    const followUp = reply.commands.filter((cmd) => cmd.action !== 'waypoints');
+    if (followUp.length > 0 && serverCommandHandler) {
+      try {
+        await serverCommandHandler(followUp);
+      } catch {
+        // Never break upload flow if a follow-up command fails
+      }
+    }
+    return true;
   } catch {
     return false;
   }

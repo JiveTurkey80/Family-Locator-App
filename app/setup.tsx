@@ -212,7 +212,7 @@ export default function SetupScreen() {
         style={styles.input}
         value={haDashboardUrl}
         onChangeText={setHaDashboardUrl}
-        placeholder="https://your-ha.example.com/family-locator"
+        placeholder="https://your-ha.example.com/clanradar"
         placeholderTextColor="#64748B"
         autoCapitalize="none"
         autoCorrect={false}

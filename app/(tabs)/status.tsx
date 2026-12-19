@@ -17,7 +17,10 @@ import {
   flushLocationQueue,
   sendCurrentLocationNow,
 } from '../../src/network/uploader';
-import { getQueuedCount } from '../../src/storage/locationQueue';
+import {
+  clearLocationQueue,
+  getQueuedCount,
+} from '../../src/storage/locationQueue';
 import {
   getLastMotionState,
   getLastUploadTimestamp,
@@ -26,6 +29,7 @@ import {
   getServerReplyHealth,
   getWaypoints,
   loadPreferences,
+  resetQueueBackoffState,
   type QueueBackoffState,
   type ServerReplyHealth,
 } from '../../src/storage/preferences';
@@ -181,6 +185,26 @@ export default function StatusScreen() {
     }
   };
 
+  const handleClearQueue = () => {
+    Alert.alert(
+      'Clear Offline Queue',
+      `Discard all ${queuedCount} pending location point(s)? This cannot be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear Queue',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              await Promise.all([clearLocationQueue(), resetQueueBackoffState()]);
+              await refreshStatus();
+            })();
+          },
+        },
+      ]
+    );
+  };
+
   const badge = getStateBadge(connectionState);
   const showUnverifiedWarning =
     connectionState !== 'unconfigured' &&
@@ -281,15 +305,24 @@ export default function StatusScreen() {
       </Pressable>
 
       {queuedCount > 0 && (
-        <Pressable
-          style={[styles.secondaryBtn, sending && styles.disabledBtn]}
-          onPress={handleFlushQueue}
-          disabled={sending}
-        >
-          <Text style={styles.secondaryBtnText}>
-            Flush Offline Queue ({queuedCount})
-          </Text>
-        </Pressable>
+        <>
+          <Pressable
+            style={[styles.secondaryBtn, sending && styles.disabledBtn]}
+            onPress={handleFlushQueue}
+            disabled={sending}
+          >
+            <Text style={styles.secondaryBtnText}>
+              Flush Offline Queue ({queuedCount})
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.dangerBtn, sending && styles.disabledBtn]}
+            onPress={handleClearQueue}
+            disabled={sending}
+          >
+            <Text style={styles.dangerBtnText}>Clear Offline Queue</Text>
+          </Pressable>
+        </>
       )}
     </ScrollView>
   );
@@ -352,7 +385,16 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     alignItems: 'center',
   },
+  dangerBtn: {
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#DC2626',
+    borderRadius: 12,
+    paddingVertical: 13,
+    alignItems: 'center',
+  },
   disabledBtn: { opacity: 0.6 },
   primaryBtnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
   secondaryBtnText: { color: '#60A5FA', fontSize: 14, fontWeight: '700' },
+  dangerBtnText: { color: '#F87171', fontSize: 14, fontWeight: '700' },
 });

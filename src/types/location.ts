@@ -30,6 +30,22 @@ export interface OwnTracksWaypoint {
   lon: number;
   rad: number;
   tst?: number;
+  rid?: string;
+}
+
+export interface OwnTracksWaypointWire {
+  _type: 'waypoint';
+  desc: string;
+  lat: number;
+  lon: number;
+  rad: number;
+  tst: number;
+  rid?: string;
+}
+
+export interface OwnTracksWaypointsPayload {
+  _type: 'waypoints';
+  waypoints: OwnTracksWaypointWire[];
 }
 
 export interface OwnTracksTransitionPayload {
@@ -70,7 +86,8 @@ export interface OwnTracksStatusPayload {
 export type OwnTracksOutgoingPayload =
   | OwnTracksLocationPayload
   | OwnTracksTransitionPayload
-  | OwnTracksStatusPayload;
+  | OwnTracksStatusPayload
+  | OwnTracksWaypointsPayload;
 
 export interface OwnTracksRemoteConfiguration {
   _type?: 'configuration';
@@ -84,6 +101,10 @@ export interface OwnTracksCommandMessage {
   _type: 'cmd';
   action: string;
   configuration?: OwnTracksRemoteConfiguration;
+  waypoints?: {
+    _type?: 'waypoints';
+    waypoints?: Array<Record<string, unknown>>;
+  };
 }
 
 export interface RemoteTrackingOverride {

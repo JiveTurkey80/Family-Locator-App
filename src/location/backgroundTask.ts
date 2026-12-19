@@ -8,6 +8,7 @@ import {
   registerServerCommandHandler,
   sendCurrentLocationNow,
   sendDeviceStatusNow,
+  sendWaypointsInventoryNow,
 } from '../network/uploader';
 import {
   getLastMotionState,
@@ -18,6 +19,7 @@ import {
   setLastMotionState,
   setLowSpeedSince,
   setRemoteTrackingOverride,
+  setWaypoints,
 } from '../storage/preferences';
 import type {
   OwnTracksCommandMessage,
@@ -262,12 +264,99 @@ interface GeofenceTaskPayload {
   region: Location.LocationRegion;
 }
 
+function isFollowRegionName(desc: string): boolean {
+  return desc.startsWith('+') && desc.endsWith('follow');
+}
+
+/**
+ * Applies Clan Radar `setWaypoints` updates (adds, edits, and out-of-range
+ * coordinate deletions) and immediately re-registers OS geofences.
+ */
+async function applyRemoteWaypoints(
+  rawList: Array<Record<string, unknown>>
+): Promise<void> {
+  if (!Array.isArray(rawList) || rawList.length === 0) return;
+
+  const existing = await getWaypoints();
+  const next = [...existing];
+  let changed = false;
+
+  for (const item of rawList) {
+    if (typeof item !== 'object' || item === null) continue;
+    const desc = typeof item.desc === 'string' ? item.desc.trim() : '';
+    if (!desc || isFollowRegionName(desc)) continue;
+
+    const lat = typeof item.lat === 'number' ? item.lat : Number(item.lat);
+    const lon = typeof item.lon === 'number' ? item.lon : Number(item.lon);
+    const rad = typeof item.rad === 'number' ? item.rad : Number(item.rad);
+    const tst =
+      item.tst !== undefined && Number.isFinite(Number(item.tst))
+        ? Math.floor(Number(item.tst))
+        : undefined;
+    const rid =
+      typeof item.rid === 'string' && item.rid.trim().length > 0
+        ? item.rid.trim()
+        : undefined;
+
+    const matchIdx = next.findIndex((wp) => {
+      if (rid && wp.rid && wp.rid === rid) return true;
+      if (tst !== undefined && wp.tst !== undefined && wp.tst === tst) return true;
+      return false;
+    });
+
+    const isDeletion =
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180 ||
+      !Number.isFinite(rad) ||
+      rad <= 0;
+
+    if (isDeletion) {
+      if (matchIdx >= 0) {
+        next.splice(matchIdx, 1);
+        changed = true;
+      }
+      continue;
+    }
+
+    const updated: OwnTracksWaypoint = {
+      desc,
+      lat,
+      lon,
+      rad: Math.max(50, Math.round(rad)),
+      ...(tst !== undefined && { tst }),
+      ...(rid !== undefined
+        ? { rid }
+        : matchIdx >= 0 && next[matchIdx].rid
+          ? { rid: next[matchIdx].rid }
+          : {}),
+    };
+
+    if (matchIdx >= 0) {
+      next[matchIdx] = updated;
+    } else {
+      next.push(updated);
+    }
+    changed = true;
+  }
+
+  if (changed) {
+    await setWaypoints(next);
+    await syncGeofences(undefined, true);
+  }
+}
+
 export async function handleServerCommands(
   commands: OwnTracksCommandMessage[]
 ): Promise<void> {
   let latestSetConfig: OwnTracksCommandMessage | null = null;
   let shouldReportLocation = false;
   let shouldReportStatus = false;
+  let shouldReportWaypoints = false;
+  const incomingWaypointBatches: Array<Array<Record<string, unknown>>> = [];
 
   for (const cmd of commands) {
     if (cmd.action === 'setConfiguration' && cmd.configuration) {
@@ -276,6 +365,13 @@ export async function handleServerCommands(
       shouldReportLocation = true;
     } else if (cmd.action === 'status' || cmd.action === 'reportStatus') {
       shouldReportStatus = true;
+    } else if (cmd.action === 'waypoints') {
+      shouldReportWaypoints = true;
+    } else if (
+      cmd.action === 'setWaypoints' &&
+      Array.isArray(cmd.waypoints?.waypoints)
+    ) {
+      incomingWaypointBatches.push(cmd.waypoints.waypoints);
     }
   }
 
@@ -336,6 +432,14 @@ export async function handleServerCommands(
         await startBackgroundTracking(prefs.sensitivity, 'stationary', null);
       }
     }
+  }
+
+  for (const batch of incomingWaypointBatches) {
+    await applyRemoteWaypoints(batch);
+  }
+
+  if (shouldReportWaypoints) {
+    await sendWaypointsInventoryNow();
   }
 
   if (shouldReportLocation && prefs.trackingEnabled) {

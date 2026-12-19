@@ -12,7 +12,10 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
-import { loadPreferences } from '../../src/storage/preferences';
+import {
+  getMapCacheClearNonce,
+  loadPreferences,
+} from '../../src/storage/preferences';
 
 export default function MapScreen() {
   const router = useRouter();
@@ -20,13 +23,26 @@ export default function MapScreen() {
   const [dashboardUrl, setDashboardUrl] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [canGoBack, setCanGoBack] = useState(false);
+  const lastCacheNonceRef = useRef<number>(0);
 
   useFocusEffect(
     useCallback(() => {
       void (async () => {
-        const prefs = await loadPreferences();
+        const [prefs, cacheNonce] = await Promise.all([
+          loadPreferences(),
+          getMapCacheClearNonce(),
+        ]);
         setDashboardUrl(prefs.haDashboardUrl);
         setLoading(false);
+
+        if (cacheNonce > 0 && cacheNonce !== lastCacheNonceRef.current) {
+          const hadPrevious = lastCacheNonceRef.current !== 0;
+          lastCacheNonceRef.current = cacheNonce;
+          if (hadPrevious || webViewRef.current) {
+            webViewRef.current?.clearCache?.(true);
+            webViewRef.current?.reload();
+          }
+        }
       })();
     }, [])
   );
