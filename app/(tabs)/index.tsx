@@ -11,15 +11,21 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { WebView } from 'react-native-webview';
+import { WebView, type WebViewNavigation } from 'react-native-webview';
 import {
   getMapCacheClearNonce,
   loadPreferences,
 } from '../../src/storage/preferences';
 
+interface WebViewHandle {
+  clearCache?: (includeDiskFiles: boolean) => void;
+  reload: () => void;
+  goBack: () => void;
+}
+
 export default function MapScreen() {
   const router = useRouter();
-  const webViewRef = useRef<WebView>(null);
+  const webViewRef = useRef<WebViewHandle | null>(null);
   const [dashboardUrl, setDashboardUrl] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -87,7 +93,7 @@ export default function MapScreen() {
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
       <WebView
-        ref={webViewRef}
+        ref={webViewRef as never}
         source={{ uri: dashboardUrl }}
         style={styles.webview}
         sharedCookiesEnabled={true}
@@ -95,10 +101,12 @@ export default function MapScreen() {
         domStorageEnabled={true}
         javaScriptEnabled={true}
         allowsInlineMediaPlayback={true}
-        onNavigationStateChange={(navState) => setCanGoBack(navState.canGoBack)}
+        onNavigationStateChange={(navState: WebViewNavigation) =>
+          setCanGoBack(navState.canGoBack)
+        }
         startInLoadingState={true}
         renderLoading={() => (
-          <View style={styles.webviewLoader}>
+          <View style={[StyleSheet.absoluteFill, styles.webviewLoader]}>
             <ActivityIndicator size="large" color="#2563EB" />
           </View>
         )}
@@ -118,7 +126,6 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#0F172A' },
   webview: { flex: 1, backgroundColor: '#0F172A' },
   webviewLoader: {
-    ...StyleSheet.absoluteFillObject,
     backgroundColor: '#0F172A',
     justifyContent: 'center',
     alignItems: 'center',

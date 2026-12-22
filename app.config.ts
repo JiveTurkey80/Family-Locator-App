@@ -4,11 +4,10 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'Family Locator',
   slug: 'family-locator-app',
-  version: '1.3.0',
+  version: '1.4.0',
   orientation: 'portrait',
   scheme: ['familylocator', 'clanradar', 'owntracks'],
   userInterfaceStyle: 'automatic',
-  newArchEnabled: false,
   ios: {
     supportsTablet: true,
     bundleIdentifier: 'com.familylocator.app',
@@ -53,9 +52,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   plugins: [
     'expo-router',
+    'expo-font',
     'expo-secure-store',
     'expo-sqlite',
-    'react-native-libsodium',
     './plugins/withBackgroundLocationUpdates',
     [
       'expo-location',

@@ -168,13 +168,13 @@ function getLocationOptions(
 ): Location.LocationTaskOptions {
   if (mode === 'moving') {
     if (remoteOverride?.mode === 'move') {
-      // Keep a 5s floor on Android so expo-task-manager's JobScheduler is not
-      // repeatedly cancelled/rescheduled before firing, while staying <= 6s for
-      // Family Locator's driving/crash checks.
+      // With direct foreground-service dispatch on Android (bypassing JobScheduler),
+      // we can honor 2s live intervals so consecutive fixes stay well inside
+      // Clan Radar's <= 6s crash detection window.
       const timeInterval =
         Platform.OS === 'android'
-          ? clamp((remoteOverride.moveModeLocatorIntervalSec ?? 5) * 1000, 5_000, 60_000)
-          : clamp((remoteOverride.locatorIntervalSec ?? 5) * 1000, 1_000, 60_000);
+          ? clamp((remoteOverride.moveModeLocatorIntervalSec ?? 2) * 1000, 2_000, 60_000)
+          : clamp((remoteOverride.locatorIntervalSec ?? 2) * 1000, 1_000, 60_000);
       const distanceInterval =
         Platform.OS === 'android'
           ? 0
@@ -197,15 +197,7 @@ function getLocationOptions(
     }
 
     const timeInterval =
-      Platform.OS === 'android'
-        ? sensitivity === 'battery_saver'
-          ? 30_000
-          : 5_000
-        : sensitivity === 'high'
-          ? 2_000
-          : sensitivity === 'balanced'
-            ? 5_000
-            : 30_000;
+      sensitivity === 'high' ? 2_000 : sensitivity === 'balanced' ? 3_000 : 30_000;
     const distanceInterval =
       Platform.OS === 'android'
         ? sensitivity === 'battery_saver'
@@ -236,15 +228,32 @@ function getLocationOptions(
     };
   }
 
+  // Stationary / parked mode:
+  // On iOS, expo-location ignores timeInterval, so distanceInterval: 0 would keep
+  // GPS active continuously. Use a coarse distance filter + low accuracy and let
+  // the +follow (100m) and saved-place geofences wake us immediately on departure.
+  const isIos = Platform.OS === 'ios';
   const timeInterval =
     sensitivity === 'high' ? 60_000 : sensitivity === 'balanced' ? 120_000 : 300_000;
+  const stationaryDistanceInterval = isIos
+    ? sensitivity === 'high'
+      ? 250
+      : sensitivity === 'balanced'
+        ? 500
+        : 1_000
+    : 0;
+  const stationaryAccuracy = isIos
+    ? sensitivity === 'battery_saver'
+      ? Location.Accuracy.Lowest
+      : Location.Accuracy.Low
+    : Location.Accuracy.Balanced;
 
   return {
-    accuracy: Location.Accuracy.Balanced,
+    accuracy: stationaryAccuracy,
     timeInterval,
-    distanceInterval: 0,
+    distanceInterval: stationaryDistanceInterval,
     showsBackgroundLocationIndicator: true,
-    pausesUpdatesAutomatically: false,
+    pausesUpdatesAutomatically: isIos,
     activityType: Location.ActivityType.Other,
     foregroundService: {
       notificationTitle: 'Family Locator',

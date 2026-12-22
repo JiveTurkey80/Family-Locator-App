@@ -1,16 +1,13 @@
-import {
-  crypto_secretbox_KEYBYTES,
-  crypto_secretbox_NONCEBYTES,
-  crypto_secretbox_easy,
-  crypto_secretbox_open_easy,
-  randombytes_buf,
-  ready,
-} from 'react-native-libsodium';
+import * as Crypto from 'expo-crypto';
+import nacl from 'tweetnacl';
 import type {
   OwnTracksEncryptedPayload,
   OwnTracksLocationPayload,
   OwnTracksOutgoingPayload,
 } from '../types/location';
+
+const SECRETBOX_KEY_BYTES = nacl.secretbox.keyLength;
+const SECRETBOX_NONCE_BYTES = nacl.secretbox.nonceLength;
 
 const BASE64_CHARS =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -80,26 +77,24 @@ export function normalizeSecretKey(rawKey: string): Uint8Array {
   }
 
   const utf8Bytes = new TextEncoder().encode(trimmed);
-  const keyBytes = new Uint8Array(crypto_secretbox_KEYBYTES);
-  keyBytes.set(utf8Bytes.slice(0, crypto_secretbox_KEYBYTES));
+  const keyBytes = new Uint8Array(SECRETBOX_KEY_BYTES);
+  keyBytes.set(utf8Bytes.slice(0, SECRETBOX_KEY_BYTES));
   return keyBytes;
 }
 
 /**
  * Encrypts an OwnTracks outgoing payload (location, transition, or status)
- * using libsodium crypto_secretbox_easy with a random 24-byte nonce prepended
- * to the ciphertext, Base64-encoded.
+ * using XSalsa20-Poly1305 (NaCl / libsodium secretbox) with a random 24-byte
+ * nonce prepended to the ciphertext, Base64-encoded.
  */
 export async function encryptOwnTracksPayload(
   payload: OwnTracksOutgoingPayload,
   rawKey: string
 ): Promise<OwnTracksEncryptedPayload> {
-  await ready;
-
   const keyBytes = normalizeSecretKey(rawKey);
-  const nonce = randombytes_buf(crypto_secretbox_NONCEBYTES);
+  const nonce = Crypto.getRandomBytes(SECRETBOX_NONCE_BYTES);
   const plaintext = new TextEncoder().encode(JSON.stringify(payload));
-  const ciphertext = crypto_secretbox_easy(plaintext, nonce, keyBytes);
+  const ciphertext = nacl.secretbox(plaintext, nonce, keyBytes);
 
   const combined = new Uint8Array(nonce.length + ciphertext.length);
   combined.set(nonce, 0);
@@ -132,17 +127,18 @@ export async function decryptOwnTracksJson<T = unknown>(
   encrypted: OwnTracksEncryptedPayload,
   rawKey: string
 ): Promise<T> {
-  await ready;
-
   const keyBytes = normalizeSecretKey(rawKey);
   const combined = base64ToUint8Array(encrypted.data);
-  if (combined.length <= crypto_secretbox_NONCEBYTES) {
+  if (combined.length <= SECRETBOX_NONCE_BYTES) {
     throw new Error('Encrypted payload is too short');
   }
 
-  const nonce = combined.slice(0, crypto_secretbox_NONCEBYTES);
-  const ciphertext = combined.slice(crypto_secretbox_NONCEBYTES);
-  const plaintext = crypto_secretbox_open_easy(ciphertext, nonce, keyBytes);
+  const nonce = combined.slice(0, SECRETBOX_NONCE_BYTES);
+  const ciphertext = combined.slice(SECRETBOX_NONCE_BYTES);
+  const plaintext = nacl.secretbox.open(ciphertext, nonce, keyBytes);
+  if (!plaintext) {
+    throw new Error('Failed to decrypt OwnTracks payload');
+  }
 
   return JSON.parse(new TextDecoder().decode(plaintext)) as T;
 }

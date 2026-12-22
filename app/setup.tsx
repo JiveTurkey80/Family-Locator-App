@@ -268,7 +268,7 @@ export default function SetupScreen() {
       <Modal visible={scannerOpen} animationType="slide">
         <View style={styles.scannerContainer}>
           <CameraView
-            style={StyleSheet.absoluteFillObject}
+            style={StyleSheet.absoluteFill}
             barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
             onBarcodeScanned={({ data }) => {
               setScannerOpen(false);

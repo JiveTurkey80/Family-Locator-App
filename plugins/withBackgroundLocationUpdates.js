@@ -3,7 +3,8 @@ const path = require('path');
 const { withDangerousMod } = require('@expo/config-plugins');
 
 const MODULE_MARKER = 'val taskAlreadyRunning = mTaskManager.taskHasConsumerOfClass';
-const CONSUMER_MARKER = 'if (!AppForegroundedSingleton.isForegrounded && mService == null)';
+const CONSUMER_BG_MARKER = 'if (!isForegrounded && mService == null)';
+const DIRECT_DISPATCH_MARKER = 'private fun dispatchLocationData(';
 
 function patchFile(filePath, marker, target, replacement, label) {
   if (!fs.existsSync(filePath)) {
@@ -23,9 +24,14 @@ function patchFile(filePath, marker, target, replacement, label) {
 }
 
 /**
- * Allows expo-location on Android to update LocationRequest options and the
- * notification of an ALREADY-RUNNING foreground location service from the
- * background (e.g. switching between stationary 2m mode and 5s driving/live mode).
+ * Patches expo-location on Android to:
+ * 1. Allow updating LocationRequest options and the notification of an
+ *    already-running foreground location service from the background
+ *    (e.g. switching between stationary mode and 2s live/driving mode).
+ * 2. Dispatch location updates directly to mTask.execute(...) when the
+ *    foreground service (mService) is bound, bypassing Android's JobScheduler
+ *    so 2-second live updates are never cancelled or throttled before firing
+ *    (required for Clan Radar's <= 6s crash detection window).
  */
 module.exports = function withBackgroundLocationUpdates(config) {
   return withDangerousMod(config, [
@@ -58,32 +64,69 @@ module.exports = function withBackgroundLocationUpdates(config) {
         'LocationModule.kt'
       );
 
+      const consumerPath = path.join(locBase, 'taskConsumers', 'LocationTaskConsumer.kt');
+
       patchFile(
-        path.join(locBase, 'taskConsumers', 'LocationTaskConsumer.kt'),
-        CONSUMER_MARKER,
-        `    if (!AppForegroundedSingleton.isForegrounded) {
+        consumerPath,
+        CONSUMER_BG_MARKER,
+        `    if (!isForegrounded) {
       Log.w(TAG, "Foreground location task cannot be started while the app is in the background!")
       return
     }`,
-        `    if (!AppForegroundedSingleton.isForegrounded && mService == null) {
+        `    if (!isForegrounded && mService == null) {
       Log.w(TAG, "Foreground location task cannot be started while the app is in the background!")
       return
     }`,
-        'LocationTaskConsumer.kt'
+        'LocationTaskConsumer.kt (background foreground-service update)'
       );
 
       patchFile(
-        path.join(locBase, 'taskConsumers', 'LocationTaskConsumer.kt'),
-        'Failed to update foreground notification',
-        `      // Restart the service with new service options.
-      mService?.startForeground(options.getArguments(FOREGROUND_SERVICE_KEY).toBundle())`,
-        `      // Update the already-running foreground service notification.
-      try {
-        mService?.startForeground(options.getArguments(FOREGROUND_SERVICE_KEY).toBundle())
-      } catch (e: Exception) {
-        Log.w(TAG, "Failed to update foreground notification", e)
-      }`,
-        'LocationTaskConsumer.kt (startForeground guard)'
+        consumerPath,
+        DIRECT_DISPATCH_MARKER,
+        `    if (data.isNotEmpty()) {
+      mLastReportedLocation = lastReported
+      taskManagerUtils.scheduleJob(context, mTask, data)
+    }`,
+        `    if (data.isNotEmpty()) {
+      mLastReportedLocation = lastReported
+      dispatchLocationData(context, data)
+    }`,
+        'LocationTaskConsumer.kt (immediate direct dispatch)'
+      );
+
+      patchFile(
+        consumerPath,
+        'dispatchLocationData(context, data)\n    }\n  }\n\n  private fun shouldReportDeferredLocations()',
+        `      // Schedule new job.
+      taskManagerUtils.scheduleJob(context, mTask, data)
+    }
+  }
+
+  private fun shouldReportDeferredLocations()`,
+        `      // Dispatch directly when foreground service is active to avoid JobScheduler throttling.
+      dispatchLocationData(context, data)
+    }
+  }
+
+  private fun dispatchLocationData(context: Context, data: List<PersistableBundle>) {
+    if (mService != null) {
+      val locationBundles = ArrayList<Bundle>()
+      for (persistableLocationBundle in data) {
+        val locationBundle = Bundle()
+        val coordsBundle = Bundle()
+        coordsBundle.putAll(persistableLocationBundle.getPersistableBundle("coords"))
+        locationBundle.putAll(persistableLocationBundle)
+        locationBundle.putBundle("coords", coordsBundle)
+        locationBundles.add(locationBundle)
+      }
+      executeTaskWithLocationBundles(locationBundles) { }
+    } else {
+      taskManagerUtils.scheduleJob(context, mTask, data)
+    }
+  }
+
+  private fun shouldReportDeferredLocations()`,
+        'LocationTaskConsumer.kt (deferred direct dispatch)'
       );
 
       return modConfig;

@@ -22,7 +22,11 @@ export default function TabsLayout() {
           title: 'Map',
           headerShown: false,
           tabBarIcon: ({ color, size }) => (
-            <Ionicons name="map-outline" size={size} color={color} />
+            <Ionicons
+              name="map-outline"
+              size={size}
+              color={typeof color === 'string' ? color : undefined}
+            />
           ),
         }}
       />
@@ -31,7 +35,11 @@ export default function TabsLayout() {
         options={{
           title: 'Status',
           tabBarIcon: ({ color, size }) => (
-            <Ionicons name="pulse-outline" size={size} color={color} />
+            <Ionicons
+              name="pulse-outline"
+              size={size}
+              color={typeof color === 'string' ? color : undefined}
+            />
           ),
         }}
       />
@@ -40,7 +48,11 @@ export default function TabsLayout() {
         options={{
           title: 'Settings',
           tabBarIcon: ({ color, size }) => (
-            <Ionicons name="settings-outline" size={size} color={color} />
+            <Ionicons
+              name="settings-outline"
+              size={size}
+              color={typeof color === 'string' ? color : undefined}
+            />
           ),
         }}
       />
